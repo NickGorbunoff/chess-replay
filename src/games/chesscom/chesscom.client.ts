@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import type { NewGame } from '../games.repository.js';
 
 const apiOrigin = 'https://api.chess.com';
@@ -41,19 +42,25 @@ export interface ChessComArchivedGame {
 }
 
 export type LatestGameResult = { kind: 'found'; game: NewGame } | { kind: 'no_eligible_games' };
+export type ArchiveScanStatus = 'complete' | 'archive_limit_reached' | 'deadline_reached';
+
+export interface RecentGamesResult {
+  games: NewGame[];
+  scanStatus: ArchiveScanStatus;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function normalizedUsername(value: unknown): string | undefined {
+export function normalizeChessComUsername(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const name = value.trim().toLowerCase();
   return /^[a-z0-9_-]+$/.test(name) ? name : undefined;
 }
 
 function playerPath(username: string): string {
-  const name = normalizedUsername(username);
+  const name = normalizeChessComUsername(username);
   if (!name) throw new RangeError('Invalid Chess.com username');
   return `/pub/player/${name}/games`;
 }
@@ -79,8 +86,8 @@ function parseGame(value: unknown, index: number): ChessComArchivedGame {
 
   const { uuid, pgn, rules, time_class, end_time, white, black } = value;
   const url = canonicalGameUrl(value.url);
-  const whiteUsername = normalizedUsername(isRecord(white) ? white.username : undefined);
-  const blackUsername = normalizedUsername(isRecord(black) ? black.username : undefined);
+  const whiteUsername = normalizeChessComUsername(isRecord(white) ? white.username : undefined);
+  const blackUsername = normalizeChessComUsername(isRecord(black) ? black.username : undefined);
   if (!url || !whiteUsername || !blackUsername ||
       typeof rules !== 'string' || !rules.trim() ||
       typeof time_class !== 'string' || !time_class.trim() ||
@@ -124,6 +131,7 @@ export class ChessComClient {
   private readonly requestTimeoutMs: number;
   private readonly deadlineMs: number;
   private readonly maxArchives: number;
+  private requestQueue = Promise.resolve();
 
   constructor(options: ChessComClientOptions, private readonly fetcher: typeof fetch = globalThis.fetch) {
     if (!options.userAgent.trim()) throw new RangeError('Chess.com User-Agent is required');
@@ -177,33 +185,75 @@ export class ChessComClient {
   }
 
   async findLatestEligibleGame(username: string): Promise<LatestGameResult> {
-    const player = normalizedUsername(username);
-    if (!player) throw new RangeError('Invalid Chess.com username');
-    const deadline = AbortSignal.timeout(this.deadlineMs);
-    const months = await this.getArchiveMonths(player, deadline);
-
-    for (const month of months.slice(0, this.maxArchives)) {
-      const games = await this.getMonthlyGames(player, month, deadline);
-      let latest: NewGame | undefined;
-      for (const game of games) {
-        const candidate = toEligibleGame(game, player);
-        if (!candidate) continue;
-
-        if (!latest || candidate.endedAt > latest.endedAt ||
-            (+candidate.endedAt === +latest.endedAt && candidate.externalGameId < latest.externalGameId)) {
-          latest = candidate;
-        }
-      }
-      if (latest) return { kind: 'found', game: latest };
+    const { games: [game], scanStatus } = await this.findRecentEligibleGames(username, 1);
+    if (game) return { kind: 'found', game };
+    if (scanStatus === 'deadline_reached') {
+      throw new ChessComError('request_timeout', 'Chess.com overall deadline exceeded');
     }
-
-    if (months.length > this.maxArchives) {
+    if (scanStatus === 'archive_limit_reached') {
       throw new ChessComError('archive_scan_limit_reached', 'Chess.com archive scan limit reached');
     }
     return { kind: 'no_eligible_games' };
   }
 
+  async findRecentEligibleGames(username: string, limit: number): Promise<RecentGamesResult> {
+    const player = normalizeChessComUsername(username);
+    if (!player) throw new RangeError('Invalid Chess.com username');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+      throw new RangeError('Chess.com game limit must be an integer from 1 to 20');
+    }
+
+    const deadline = AbortSignal.timeout(this.deadlineMs);
+    const months = await this.getArchiveMonths(player, deadline);
+    const games: NewGame[] = [];
+    const seen = new Set<string>();
+
+    for (const month of months.slice(0, this.maxArchives)) {
+      let archive;
+      try {
+        archive = await this.getMonthlyGames(player, month, deadline);
+      } catch (error) {
+        if (deadline.aborted && error instanceof ChessComError && error.code === 'request_timeout') {
+          return { games, scanStatus: 'deadline_reached' };
+        }
+        throw error;
+      }
+
+      const candidates = archive.flatMap((game) => toEligibleGame(game, player) ?? []);
+      candidates.sort((a, b) => {
+        const byEndTime = b.endedAt.getTime() - a.endedAt.getTime();
+        if (byEndTime || a.externalGameId === b.externalGameId) return byEndTime;
+        return a.externalGameId < b.externalGameId ? -1 : 1;
+      });
+      for (const game of candidates) {
+        if (seen.has(game.externalGameId)) continue;
+        seen.add(game.externalGameId);
+        games.push(game);
+        if (games.length === limit) return { games, scanStatus: 'complete' };
+      }
+    }
+
+    return { games, scanStatus: months.length > this.maxArchives ? 'archive_limit_reached' : 'complete' };
+  }
+
   private async requestJson(path: string, deadline: AbortSignal, isArchiveIndex = false): Promise<unknown> {
+    const request = this.requestQueue.then(() => this.fetchJson(path, deadline, isArchiveIndex));
+    this.requestQueue = request.then(() => {}, () => {});
+
+    // The operation can expire while queued. The queued job checks the same signal before fetching.
+    const deadlineError = () => new ChessComError('request_timeout', 'Chess.com overall deadline exceeded');
+    let subscription: ReturnType<typeof addAbortListener> | undefined;
+    const expiration = new Promise<never>((_, reject) => {
+      subscription = addAbortListener(deadline, () => reject(deadlineError()));
+    });
+    try {
+      return await Promise.race([request, expiration]);
+    } finally {
+      subscription?.[Symbol.dispose]();
+    }
+  }
+
+  private async fetchJson(path: string, deadline: AbortSignal, isArchiveIndex: boolean): Promise<unknown> {
     const requestTimeout = AbortSignal.timeout(this.requestTimeoutMs);
     const signal = AbortSignal.any([deadline, requestTimeout]);
     try {

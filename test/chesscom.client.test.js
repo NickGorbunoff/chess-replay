@@ -208,3 +208,32 @@ test('uses one deadline for the index and sequential monthly requests', async ()
   assert.equal(calls.length, 2);
   assert.equal(indexSignal.aborted, true);
 });
+
+test('returns only games from fully read archives when the overall deadline interrupts a batch', async () => {
+  const { client } = mockClient([
+    index, month, ({ signal }) => delay(1_000, undefined, { signal }),
+  ], { requestTimeoutMs: 1_000, deadlineMs: 100 });
+  const result = await client.findRecentEligibleGames(player, 2);
+  assert.equal(result.scanStatus, 'deadline_reached');
+  assert.deepEqual(result.games.map((game) => game.externalGameId), [game.uuid.toLowerCase()]);
+});
+
+test('serializes archive requests across simultaneous scans on the same client', async () => {
+  let active = 0;
+  let peak = 0;
+  const requests = [];
+  const client = new ChessComClient({ userAgent }, async (url) => {
+    requests.push(url);
+    peak = Math.max(peak, ++active);
+    await delay(5);
+    active--;
+    return Response.json(url.endsWith('/archives') ? index : month);
+  });
+  const results = await Promise.all([
+    client.findRecentEligibleGames(player, 1),
+    client.findRecentEligibleGames(player, 1),
+  ]);
+  assert.equal(peak, 1);
+  assert.equal(requests.length, 4);
+  assert.ok(results.every((result) => result.scanStatus === 'complete' && result.games.length === 1));
+});
