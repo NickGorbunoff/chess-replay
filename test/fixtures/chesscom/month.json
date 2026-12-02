@@ -1,0 +1,14 @@
+{
+  "games": [
+    {
+      "url": "https://www.chess.com/game/live/123456789",
+      "uuid": "8B331DA0-B326-4D73-92D9-F94E36D4EF05",
+      "pgn": "[White \"Maple_Knight\"]\n[Black \"River_Bishop\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6 4. Qxf7# 1-0\n",
+      "time_class": "rapid",
+      "rules": "chess",
+      "end_time": 1795373120,
+      "white": { "username": "Maple_Knight", "result": "win" },
+      "black": { "username": "River_Bishop", "result": "checkmated" }
+    }
+  ]
+}
