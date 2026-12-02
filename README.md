@@ -1,6 +1,6 @@
 # ChessReplay
 
-ChessReplay is a backend-first project for turning mistakes from completed Chess.com games into personalized puzzles. The current foundation provides a NestJS API and PostgreSQL readiness check.
+ChessReplay is a backend-first project for turning mistakes from completed Chess.com games into personalized puzzles. The NestJS API imports recent games into PostgreSQL and exposes stored game metadata and PGN.
 
 ## Local setup
 
@@ -35,7 +35,7 @@ npm run prisma:validate
 npm test
 ```
 
-`npm test` generates the Prisma client, compiles TypeScript, and runs the health tests and mocked Chess.com client tests. The live curl check above verifies the actual Prisma connection.
+`npm test` generates the Prisma client, compiles TypeScript, and runs the health tests and mocked Chess.com client tests. Run `npm run test:integration` for repository and REST API tests against PostgreSQL. Those API tests replace Chess.com HTTP responses with fixtures.
 
 ### PostgreSQL integration tests
 
@@ -67,4 +67,66 @@ docker compose stop postgres-test
 
 The client uses the [Chess.com Published-Data API](https://www.chess.com/news/view/published-data-api). It fetches the archive index, then reads monthly archives sequentially from newest to oldest. It selects a completed standard rapid, blitz, or bullet game that includes the requested player and has PGN. Within a month, it compares end times and breaks ties by external game ID.
 
-Configure the client with a contact-bearing `userAgent` and optional `requestTimeoutMs` (default 5,000), `deadlineMs` (15,000), and `maxArchives` (6 monthly requests, excluding the index). The timeout covers response-body reads. The deadline covers the entire search. A scan that exhausts the index without a match returns `no_eligible_games`. A scan capped before exhausting it raises `archive_scan_limit_reached`. An index HTTP 404 maps to `player_not_found`. A missing listed archive or unexpected HTTP status is an upstream HTTP error. The client does not retry or follow redirects.
+The API uses a 5-second timeout per request, a 15-second deadline for the search, and at most six monthly archive requests after the index. The timeout covers response-body reads and the deadline includes waiting for other requests in the same process. The default User-Agent is `ChessReplay/0.1`. Set `CHESSCOM_USER_AGENT` to override it. The client does not retry or follow redirects.
+
+## Games REST API
+
+### Import
+
+`POST /games/import` accepts a JSON object with `username` and an optional integer `limit` from 1 to 20. The default is 20. Usernames are trimmed and lowercased and must contain only ASCII letters, digits, underscores, or hyphens.
+
+```json
+{"username":"Hikaru","limit":1}
+```
+
+Example HTTP 200 response:
+
+```json
+{
+  "username": "hikaru",
+  "selectedCount": 1,
+  "importedCount": 1,
+  "existingCount": 0,
+  "gameIds": ["32f8ff65-5173-46f2-aa86-a3fb55f62e5d"],
+  "scanStatus": "complete"
+}
+```
+
+Game IDs are returned newest first, including existing games. `scanStatus` is `complete` when the requested count was reached or all listed months were read. If fewer games exist, the response contains the available games. Zero selected games with `complete` means there were no eligible games. If the monthly cap or overall deadline stops a scan after the index was read, the status is `archive_limit_reached` or `deadline_reached`. The response contains only games selected from months read in full, even if that count is zero.
+
+Upstream requests finish before database writes start. Games are written one at a time and existing rows retain their original contents. A write failure returns HTTP 503 with `code: "database_error"` and a `progress` object in the same shape as the success response. It includes the full `selectedCount` and only confirmed writes or lookups in the other counts and IDs. Earlier commits remain in PostgreSQL. If a connection fails after PostgreSQL commits, the write may already exist even if it is absent from `progress`. Retrying remains safe under the source identity constraint.
+
+### List and details
+
+- `GET /games?username=hikaru&limit=20` returns `{"games":[...],"nextCursor":null}`. Each item has `id`, `provider`, `externalGameId`, `sourceUrl`, `whiteUsername`, `blackUsername`, `endedAt`, `createdAt`, and `updatedAt`. Times are ISO 8601 strings. The optional username matches either color. The default page size is 20, and the maximum is 100.
+- Sort order is `endedAt DESC, id DESC`. Pass `nextCursor` as `cursor` on the next request, keeping the same username filter. A null cursor means the end of the list. Pages reflect the database at the time of each request. Games inserted ahead of the cursor are visible when paging restarts.
+- `GET /games/:id` returns the same fields plus the original `pgn`. The ID must be a UUID. An unknown UUID returns 404.
+
+### Errors
+
+Application errors contain a machine-readable `code` and a public `message`. Malformed JSON is rejected by the HTTP parser with 400 before the import handler runs. Database and upstream diagnostics stay out of responses.
+
+| HTTP | Code | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_input` | Invalid username, limit, cursor, or game ID |
+| 404 | `player_not_found`, `game_not_found` | Missing Chess.com archive index or unknown stored game |
+| 502 | `upstream_server_error`, `upstream_http_error`, `invalid_upstream_response`, `network_error` | Chess.com request failed, including when a listed month is missing |
+| 503 | `rate_limited`, `database_error` | Chess.com returned 429 or a database operation failed |
+| 504 | `request_timeout` | A request timed out or the deadline expired before the index was read |
+
+### Manual verification
+
+Start the app using the local setup above. In a separate terminal, import three games from a public profile, inspect the first page, and retrieve the original PGN for one game:
+
+```sh
+result=$(curl --fail-with-body --silent --show-error \
+  --json '{"username":"Hikaru","limit":3}' http://127.0.0.1:3000/games/import)
+printf '%s\n' "$result"
+game_id=$(printf '%s' "$result" | node -pe 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).gameIds[0]')
+first_page=$(curl --fail-with-body --silent --show-error 'http://127.0.0.1:3000/games?username=hikaru&limit=1')
+printf '%s\n' "$first_page"
+cursor=$(printf '%s' "$first_page" | node -pe 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).nextCursor')
+curl --fail-with-body --get 'http://127.0.0.1:3000/games' \
+  --data-urlencode 'username=hikaru' --data-urlencode 'limit=1' --data-urlencode "cursor=$cursor"
+curl --fail-with-body "http://127.0.0.1:3000/games/$game_id"
+```
