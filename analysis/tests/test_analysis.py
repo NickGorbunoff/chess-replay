@@ -234,8 +234,10 @@ done
     launched = []
     popen = chess.engine.SimpleEngine.popen_uci
 
-    def track_process(*args, **kwargs):
-        process = popen(*args, **kwargs)
+    def track_process(command, *, timeout):
+        # This test times out a search, so allow the fixture a separate startup budget.
+        process = popen(command, timeout=5.0)
+        process.timeout = timeout
         launched.append(process)
         return process
 
