@@ -1,0 +1,11 @@
+[Event "Endgame training"]
+[Site "Local"]
+[Date "2026.12.02"]
+[Round "1"]
+[White "Taylor"]
+[Black "Morgan"]
+[Result "1-0"]
+[SetUp "1"]
+[FEN "8/P6k/8/8/8/8/8/6K1 w - - 0 42"]
+
+42. a8=Q 1-0

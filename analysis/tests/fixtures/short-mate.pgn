@@ -1,0 +1,10 @@
+[Event "Rapid training game"]
+[Site "Local"]
+[Date "2026.12.02"]
+[Round "1"]
+[White "Maple Knight"]
+[Black "River Bishop"]
+[Result "1-0"]
+
+1. e4 {[%clk 0:10:05]} e5 2. Bc4 Nc6 (2... Nf6 $1)
+3. Qh5 Nf6?? 4. Qxf7# 1-0
