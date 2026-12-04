@@ -204,6 +204,7 @@ Example stdout response for an analysis that found no candidates:
 ```json
 {
   "version": 1,
+  "engine_version": "Stockfish 19",
   "analyzed_positions": 1,
   "settings": {
     "depth": 12,
@@ -224,6 +225,8 @@ The unrestricted search finds a best move. If the played move differs, a second 
 
 On success the process exits with code 0 and prints one JSON document. Errors go to stderr and leave stdout empty. Exit codes are 2 for invalid input or arguments, 3 for engine startup, protocol, or process failures, 4 for timeouts, and 130 for interruption during analysis.
 
+`engine_version` is the UCI engine name, including the version reported by Stockfish. It is an additive field in the version 1 response.
+
 ### Test and limitations
 
 ```sh
@@ -239,3 +242,78 @@ The engine integration tests skip if no executable can be found. Tests use local
 Searching every position can be CPU-intensive. A position needs one or two searches, each bounded by the search budget plus its timeout allowance. UCI startup, configuration, and shutdown add their own overhead. Hash size limits the main hash table, while total engine memory includes binaries, evaluation assets, and other overhead. A strict whole-game wall-clock limit is not implemented.
 
 Time-limited searches can reach different depths on different hardware. Engine version, hash reuse, and search limits can change candidates. The analyzer accepts standard-chess main lines, including a valid starting FEN, and skips PGN comments and side variations for analysis. It uses a heuristic for significant score changes and does not validate candidate suitability as a puzzle.
+
+## Analysis REST API
+
+Install Python 3.14 and Stockfish and install the analyzer into `analysis/.venv` as shown above. The API uses that environment directly on macOS and Linux. Set environment overrides in `.env` when needed. Startup and the game API can run without the analyzer installed.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `ANALYZER_DIRECTORY` | `analysis` | Analyzer working directory |
+| `ANALYZER_PYTHON` | `<ANALYZER_DIRECTORY>/.venv/bin/python` | Python executable with the analyzer and its dependencies installed |
+| `STOCKFISH_PATH` | `stockfish` | Executable path or name on `PATH` |
+| `ANALYZER_REVISION` | `0.1.0` | Bump when analyzer logic or its dependencies change |
+| `ANALYZER_TIMEOUT_MS` | 90000 | Overall subprocess timeout in milliseconds, maximum 900000 |
+| `ANALYZER_CONCURRENCY` | 1 | Active analysis slots per Node.js instance, maximum 16 |
+| `ANALYZER_STDOUT_BYTES` | 1048576 | Maximum standard output bytes, up to 16777216 |
+| `ANALYZER_STDERR_BYTES` | 65536 | Maximum diagnostic bytes, up to 1048576 |
+
+`ANALYZER_DIRECTORY` and `ANALYZER_PYTHON` are optional. Their default and relative override paths resolve from the project root regardless of the launch directory. Setting only `ANALYZER_DIRECTORY` also changes the default Python path to that directory's `.venv/bin/python`. The adapter starts Python without a shell and sends PGN and settings as version 1 JSON through stdin. On timeout, disconnect, or shutdown it signals the POSIX process group containing Python and Stockfish. A missing group is harmless. An unexpected signal error fails the analysis. Diagnostics are drained within the byte budget and omitted from API responses and saved results.
+
+### Endpoints
+
+- `POST /games/:id/analyze` takes an optional JSON body. `scope` is `both` (default), `white`, or `black`. `settings` accepts the same keys and defaults as the CLI. The request waits for the analysis to finish or hit its timeout. Equivalent completed results return 200 with `reused: true`.
+- `GET /games/:id/analyses` returns the game's analysis summaries newest first. Each summary has status, settings, engine and contract versions, analyzed positions, duration, timestamps, failure code, and mistake count.
+- `GET /analyses/:id` returns a summary and its mistake candidates sorted by ply. Candidate evaluations retain their centipawn or mate representation. The same settings apply to all candidates in the analysis.
+
+The IDs in these routes are UUIDs. Scope and color values in responses use uppercase. The completion response is:
+
+```json
+{"id":"32f8ff65-5173-46f2-aa86-a3fb55f62e5d","status":"COMPLETED","durationMs":680,"mistakeCount":1,"reused":false}
+```
+
+| HTTP | Code | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_input` | Invalid UUID, scope, or settings |
+| 404 | `game_not_found`, `analysis_not_found` | The requested resource does not exist |
+| 409 | `analysis_running` | An equivalent analysis is running, with its ID in `analysisId` |
+| 422 | `invalid_pgn` | The analyzer rejected the stored PGN |
+| 429 | `analysis_capacity_reached` | This instance has no free analysis slots |
+| 502 | `analyzer_failed`, `invalid_analyzer_output`, `analyzer_output_limit` | The subprocess failed or returned unusable output |
+| 503 | `analyzer_unavailable`, `database_error`, `analysis_cancelled` | A local dependency failed or analysis was cancelled |
+| 504 | `analyzer_timeout` | The overall or engine-operation timeout expired |
+
+### Lifecycle and concurrency
+
+PostgreSQL uniquely identifies a run by game, scope, and a fingerprint of normalized settings, contract version, analyzer revision, and the SHA-256 of the resolved Stockfish executable. The hash is cached in memory until file metadata changes. The actual engine name and version are read from UCI. Bump `ANALYZER_REVISION` on analyzer upgrades, including changes to custom engine wrappers that do not replace the wrapper file itself.
+
+A request claims a `RUNNING` row before invoking Python. The process runs outside a database transaction. A successful result becomes `COMPLETED` in the same transaction that inserts all candidates. A failure becomes `FAILED` with a public failure code. If this update cannot reach PostgreSQL, the lease still allows recovery. A retry of an equivalent failed or expired run reuses its ID with a new attempt token. Only that token can complete or fail the row. The expiry is the subprocess timeout plus 30 seconds from the claim. An expired row stays visible as `RUNNING` until a POST reclaims it. Retries replace the previous attempt's status and failure details.
+
+The in-memory concurrency cap applies to one application instance, while unique claims apply across instances sharing PostgreSQL. There is no queue. The API has no authentication and is intended for local use. An application crash may leave an external process running until the original process group terminates. The lease fences stale writes even in that case. Deleting a game cascades to its analyses and their candidates. History currently returns all equivalent identities for a game, without pagination or per-attempt history.
+
+### Manual verification
+
+From the repository root, finish the environment setup above, then apply migrations and start the API:
+
+```sh
+npx prisma migrate deploy
+npm run build
+npm start
+```
+
+In a separate shell:
+
+```sh
+imported=$(curl --fail-with-body --silent --show-error \
+  --json '{"username":"Hikaru","limit":1}' http://127.0.0.1:3000/games/import)
+game_id=$(printf '%s' "$imported" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).gameIds[0]')
+result=$(curl --fail-with-body --silent --show-error \
+  --json '{"scope":"black","settings":{"depth":10,"max_positions":16}}' \
+  "http://127.0.0.1:3000/games/$game_id/analyze")
+printf '%s\n' "$result"
+analysis_id=$(printf '%s' "$result" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).id')
+curl --fail-with-body "http://127.0.0.1:3000/games/$game_id/analyses"
+curl --fail-with-body "http://127.0.0.1:3000/analyses/$analysis_id"
+```
+
+`npm test` exercises the adapter with a subprocess fixture. `npm run test:integration` uses real PostgreSQL and mocked analyzer results. Use `RUN_REAL_ANALYZER=1 npm run test:integration` after installing the analyzer to also run the REST smoke test with real Python and Stockfish. Run `pytest` from the activated Python environment for both the standalone unit and real-engine tests.

@@ -6,7 +6,7 @@ import chess
 import chess.engine
 import chess.pgn
 
-from .engine import Evaluation, open_stockfish, search
+from .engine import EngineFailure, Evaluation, open_stockfish, search
 from .pgn import positions
 from .settings import AnalysisSettings
 
@@ -29,6 +29,7 @@ class Mistake:
 @dataclass(frozen=True)
 class Analysis:
     version: int
+    engine_version: str
     analyzed_positions: int
     settings: AnalysisSettings
     mistakes: list[Mistake]
@@ -55,6 +56,9 @@ def analyze(
     count = 0
 
     with open_stockfish(executable, settings) as engine:
+        engine_version = engine.id.get("name")
+        if not engine_version or not engine_version.strip():
+            raise EngineFailure("Stockfish did not identify itself")
         for position in islice(positions(game, side), settings.max_positions):
             board, played = position.board, position.played_move
             count += 1
@@ -81,4 +85,4 @@ def analyze(
                         settings=settings,
                     )
                 )
-    return Analysis(1, count, settings, mistakes)
+    return Analysis(1, engine_version, count, settings, mistakes)

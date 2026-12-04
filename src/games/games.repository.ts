@@ -70,4 +70,8 @@ export class GamesRepository {
   findById(id: string): Promise<StoredGame | null> {
     return this.database.client.game.findUnique({ where: { id } });
   }
+
+  async exists(id: string): Promise<boolean> {
+    return (await this.database.client.game.findUnique({ where: { id }, select: { id: true } })) !== null;
+  }
 }
