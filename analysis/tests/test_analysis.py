@@ -40,6 +40,7 @@ def search_reply(score, move):
 @pytest.fixture
 def engine(monkeypatch):
     process = MagicMock(spec=chess.engine.SimpleEngine)
+    process.id = {"name": "Stockfish test"}
     process.__enter__.return_value = process
     launch = MagicMock(return_value=process)
     monkeypatch.setattr(chess.engine.SimpleEngine, "popen_uci", launch)

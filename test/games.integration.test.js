@@ -8,6 +8,9 @@ import { after, before, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { NestFactory } from '@nestjs/core';
 import pg from 'pg';
+import { AnalyzerError, readSettings } from '../dist/analysis/analysis-contract.js';
+import { AnalysisRepository } from '../dist/analysis/analysis.repository.js';
+import { PythonAnalyzer } from '../dist/analysis/python-analyzer.js';
 import { AppModule } from '../dist/app.module.js';
 import { DatabaseService } from '../dist/database/database.service.js';
 import { GamesRepository } from '../dist/games/games.repository.js';
@@ -43,6 +46,8 @@ let app;
 let repository;
 let client;
 let apiUrl;
+let analyzer;
+let analyses;
 
 function migrate(url) {
   execFileSync(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy'], {
@@ -76,6 +81,8 @@ before(async () => {
   apiUrl = await app.getUrl();
   repository = app.get(GamesRepository);
   client = app.get(DatabaseService).client;
+  analyzer = app.get(PythonAnalyzer);
+  analyses = app.get(AnalysisRepository);
 });
 
 after(async () => {
@@ -493,4 +500,251 @@ test('rejects invalid input and returns 404 for a valid but unknown game ID', as
     assert.equal((await request(path, { status: 400 })).code, 'invalid_input');
   }
   assert.equal((await request(`/games/${randomUUID()}`, { status: 404 })).code, 'game_not_found');
+});
+
+function analyze(id, body, status = 200) {
+  return request(`/games/${id}/analyze`, {
+    status,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function candidate(ply = 6) {
+  return {
+    ply, moveNumber: 3, color: 'black',
+    fen: 'r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 3 3',
+    playedMove: 'g8f6', bestMove: 'g7g6',
+    bestEvaluation: { kind: 'cp', value: 30, winning: null },
+    playedEvaluation: { kind: 'mate', value: -1, winning: false },
+    centipawnLoss: null, principalVariation: ['g7g6', 'h5f3'],
+  };
+}
+
+function mockAnalyzer(t, run = async () => ({ engineVersion: 'Stockfish fixture', positions: 3, mistakes: [candidate()] })) {
+  const state = { engine: 'test-engine-v1' };
+  t.mock.method(analyzer, 'prepare', async () => ({ executable: '/stockfish', identity: state.engine }));
+  const call = t.mock.method(analyzer, 'run', run);
+  return { state, call };
+}
+
+test('persists analysis and candidates, returns history and details, and reuses equivalent settings', async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-success'));
+  const { call } = mockAnalyzer(t);
+  const started = await analyze(stored.id, { scope: 'black' });
+  assert.equal(started.status, 'COMPLETED');
+  assert.equal(started.reused, false);
+  assert.equal(started.mistakeCount, 1);
+  assert.ok(Number.isInteger(started.durationMs));
+  const [, inputPgn, scope, settings] = call.mock.calls[0].arguments;
+  assert.equal(inputPgn, stored.pgn);
+  assert.equal(scope, 'black');
+  assert.deepEqual(settings, readSettings({}));
+
+  const repeated = await analyze(stored.id, { scope: 'black', settings: { depth: 12, max_positions: 100 } });
+  assert.deepEqual(repeated, { ...started, reused: true });
+  assert.equal(call.mock.callCount(), 1);
+  const history = await request(`/games/${stored.id}/analyses`);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].id, started.id);
+  assert.equal(history[0].scope, 'BLACK');
+  assert.equal(history[0].status, 'COMPLETED');
+  assert.equal(history[0].engineVersion, 'Stockfish fixture');
+  assert.equal(history[0].contractVersion, 1);
+  assert.deepEqual(history[0].settings, settings);
+  for (const field of ['startedAt', 'completedAt', 'createdAt']) {
+    assert.ok(Number.isFinite(Date.parse(history[0][field])));
+  }
+  for (const field of ['mistakes', 'fingerprint', 'attemptId', 'leaseUntil']) {
+    assert.equal(field in history[0], false);
+  }
+  const details = await request(`/analyses/${started.id}`);
+  const { id, ...mistake } = details.mistakes[0];
+  assert.ok(id);
+  assert.deepEqual(mistake, { ...candidate(), color: 'BLACK' });
+});
+
+test('different settings, sides, and engine identities produce separate analyses', async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-settings'));
+  const { state, call } = mockAnalyzer(t, async () => ({
+    engineVersion: 'Stockfish fixture', positions: 1, mistakes: [],
+  }));
+  const original = await analyze(stored.id, {});
+  const newSettings = await analyze(stored.id, { settings: { depth: 13 } });
+  const newSide = await analyze(stored.id, { scope: 'black' });
+  state.engine = 'test-engine-v2';
+  const newEngine = await analyze(stored.id, {});
+  assert.equal(new Set([original.id, newSettings.id, newSide.id, newEngine.id]).size, 4);
+  assert.equal(call.mock.callCount(), 4);
+});
+
+test('reports RUNNING for equivalent work and limits independent processes without holding a transaction', { timeout: 5000 }, async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-concurrent'));
+  const other = await repository.insertIfAbsent(game('analysis-other'));
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const { call } = mockAnalyzer(t, async () => {
+    entered.resolve();
+    await release.promise;
+    return { engineVersion: 'Stockfish fixture', positions: 0, mistakes: [] };
+  });
+  const pending = analyze(stored.id, {});
+  try {
+    await entered.promise;
+    const history = await request(`/games/${stored.id}/analyses`);
+    assert.equal(history[0].status, 'RUNNING');
+    const duplicate = await analyze(stored.id, {}, 409);
+    assert.equal(duplicate.code, 'analysis_running');
+    assert.equal(duplicate.analysisId, history[0].id);
+    assert.equal((await analyze(other.id, {}, 429)).code, 'analysis_capacity_reached');
+    assert.deepEqual(await request(`/games/${other.id}/analyses`), []);
+    assert.equal(call.mock.callCount(), 1);
+  } finally {
+    release.resolve();
+    await pending;
+  }
+});
+
+test('the database grants a single claim and rejects results from replaced attempts', async () => {
+  const stored = await repository.insertIfAbsent(game('analysis-database-claim'));
+  const settings = readSettings({});
+  const claims = await Promise.all(Array.from({ length: 4 }, () =>
+    analyses.claim(stored.id, 'both', 'database-concurrency-fixture', settings, 90_000),
+  ));
+  const [winner, ...extra] = claims.filter((claim) => claim.kind === 'claimed');
+  assert.ok(winner);
+  assert.deepEqual(extra, []);
+  assert.ok(claims.filter((claim) => claim.kind === 'existing').every((claim) => claim.row.id === winner.id));
+
+  await client.analysis.update({ where: { id: winner.id }, data: { leaseUntil: new Date(0) } });
+  const retry = await analyses.claim(stored.id, 'both', 'database-concurrency-fixture', settings, 90_000);
+  assert.equal(retry.kind, 'claimed');
+  assert.equal(retry.id, winner.id);
+  assert.notEqual(retry.attemptId, winner.attemptId);
+  assert.equal(await analyses.fail(winner.id, winner.attemptId, 'stale_failure', 1), false);
+  assert.equal(await analyses.complete(winner.id, winner.attemptId, {
+    engineVersion: 'old fixture', positions: 0, mistakes: [],
+  }, 1), false);
+  assert.equal(await analyses.fail(retry.id, retry.attemptId, 'analyzer_failed', 2), true);
+});
+
+test('persists sanitized failures and retries failed and stale rows with the same ID', async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-retry'));
+  let fail = true;
+  mockAnalyzer(t, async () => {
+    if (fail) throw new AnalyzerError('analyzer_timeout');
+    return { engineVersion: 'Stockfish fixture', positions: 3, mistakes: [candidate()] };
+  });
+  const failure = await analyze(stored.id, {}, 504);
+  assert.equal(failure.code, 'analyzer_timeout');
+  const failed = await request(`/analyses/${failure.analysisId}`);
+  assert.equal(failed.status, 'FAILED');
+  assert.equal(failed.failureCode, 'analyzer_timeout');
+  assert.equal(failed.mistakeCount, 0);
+  assert.deepEqual(failed.mistakes, []);
+  assert.equal(failed.engineVersion, null);
+
+  await client.analysis.update({
+    where: { id: failure.analysisId }, data: { status: 'RUNNING', leaseUntil: new Date(0) },
+  });
+  fail = false;
+  const recovered = await analyze(stored.id, {});
+  assert.equal(recovered.id, failure.analysisId);
+  assert.equal(recovered.reused, false);
+  const completed = await request(`/analyses/${recovered.id}`);
+  assert.equal(completed.failureCode, null);
+  assert.equal(completed.mistakeCount, 1);
+
+  fail = true;
+  const secondFailure = await analyze(stored.id, { scope: 'black' }, 504);
+  fail = false;
+  const secondRetry = await analyze(stored.id, { scope: 'black' });
+  assert.equal(secondRetry.id, secondFailure.analysisId);
+});
+
+test('rolls back results and all candidates if a candidate insert fails', async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-atomic'));
+  mockAnalyzer(t, async () => ({ engineVersion: 'Stockfish fixture', positions: 3, mistakes: [candidate(), candidate(7)] }));
+  await client.$executeRaw`ALTER TABLE "Mistake" ADD CONSTRAINT test_reject_candidate CHECK ("ply" <> 7)`;
+  try {
+    const error = await analyze(stored.id, {}, 503);
+    assert.equal(error.code, 'database_error');
+    assert.doesNotMatch(JSON.stringify(error), /constraint|SELECT|test_reject/);
+    const persisted = await request(`/analyses/${error.analysisId}`);
+    assert.equal(persisted.status, 'FAILED');
+    assert.equal(persisted.positions, null);
+    assert.equal(persisted.engineVersion, null);
+    assert.equal(persisted.mistakeCount, 0);
+    assert.deepEqual(persisted.mistakes, []);
+  } finally {
+    await client.$executeRaw`ALTER TABLE "Mistake" DROP CONSTRAINT test_reject_candidate`;
+  }
+});
+
+test('rejects invalid analysis parameters and returns 404 for missing games or analyses', async () => {
+  const stored = await repository.insertIfAbsent(game('analysis-missing'));
+  for (const input of [
+    { scope: 'red' }, { settings: null }, { settings: { depth: 0 } },
+    { settings: { threads: 2.5 } }, { settings: { invalid: 0 } }, { extra: 'ignored' },
+  ]) assert.equal((await analyze(stored.id, input, 400)).code, 'invalid_input');
+  assert.equal((await analyze('bad-id', {}, 400)).code, 'invalid_input');
+  assert.equal((await analyze(randomUUID(), {}, 404)).code, 'game_not_found');
+  assert.equal((await request(`/games/${randomUUID()}/analyses`, { status: 404 })).code, 'game_not_found');
+  assert.equal((await request(`/analyses/${randomUUID()}`, { status: 404 })).code, 'analysis_not_found');
+  assert.deepEqual(await request(`/games/${stored.id}/analyses`), []);
+});
+
+test('cascades deletion from game to analysis and its candidates', async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-cascade'));
+  mockAnalyzer(t);
+  const analysis = await analyze(stored.id, {});
+  await client.game.delete({ where: { id: stored.id } });
+  assert.equal(await client.analysis.count({ where: { id: analysis.id } }), 0);
+  assert.equal(await client.mistake.count({ where: { analysisId: analysis.id } }), 0);
+});
+
+test('cancels a running analysis when the HTTP client disconnects', { timeout: 5000 }, async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-disconnect'));
+  const entered = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  mockAnalyzer(t, async (_target, _pgn, _scope, _settings, signal) => {
+    signal.addEventListener('abort', finished.resolve, { once: true });
+    entered.resolve();
+    await finished.promise;
+    throw new AnalyzerError('analysis_cancelled');
+  });
+  const disconnect = new AbortController();
+  const response = httpFetch(new URL(`/games/${stored.id}/analyze`, apiUrl), {
+    method: 'POST', signal: disconnect.signal,
+  });
+  const aborted = assert.rejects(response, { name: 'AbortError' });
+  try {
+    await entered.promise;
+    disconnect.abort();
+    await aborted;
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const [row] = await request(`/games/${stored.id}/analyses`);
+      if (row.status === 'FAILED') {
+        assert.equal(row.failureCode, 'analysis_cancelled');
+        return;
+      }
+      await delay(20);
+    }
+    assert.fail('Disconnected analysis did not become FAILED');
+  } finally {
+    disconnect.abort();
+    finished.resolve();
+  }
+});
+
+test('real Python and Stockfish analysis through REST', { skip: process.env.RUN_REAL_ANALYZER !== '1' }, async () => {
+  const realPgn = readFileSync(new URL('../analysis/tests/fixtures/short-mate.pgn', import.meta.url), 'utf8');
+  const stored = await repository.insertIfAbsent({ ...game('real-analyzer-smoke'), pgn: realPgn });
+  const result = await analyze(stored.id, { scope: 'black', settings: { max_positions: 3, depth: 8 } });
+  assert.equal(result.status, 'COMPLETED');
+  const details = await request(`/analyses/${result.id}`);
+  assert.match(details.engineVersion, /stockfish/i);
+  assert.equal(details.positions, 3);
+  assert.ok(details.mistakes.some((mistake) => mistake.ply === 6 && mistake.playedEvaluation.kind === 'mate'));
 });

@@ -20,5 +20,67 @@ model Game {
   createdAt      DateTime @default(now()) @db.Timestamptz(3)
   updatedAt      DateTime @updatedAt @db.Timestamptz(3)
 
+  analyses       Analysis[]
+
+
   @@unique([provider, externalGameId])
+}
+
+enum AnalysisStatus {
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+enum AnalysisScope {
+  BOTH
+  WHITE
+  BLACK
+}
+
+enum PlayerColor {
+  WHITE
+  BLACK
+}
+
+model Analysis {
+  id              String         @id @default(uuid()) @db.Uuid
+  gameId          String         @db.Uuid
+  game            Game           @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  scope           AnalysisScope
+  fingerprint     String
+  status          AnalysisStatus
+  engineVersion   String?
+  contractVersion Int
+  settings        Json
+  positions       Int?
+  durationMs      Int?
+  failureCode     String?
+  createdAt       DateTime       @default(now()) @db.Timestamptz(3)
+  startedAt       DateTime       @db.Timestamptz(3)
+  completedAt     DateTime?      @db.Timestamptz(3)
+  attemptId       String         @db.Uuid
+  leaseUntil      DateTime       @db.Timestamptz(3)
+  mistakes        Mistake[]
+
+  @@unique([gameId, scope, fingerprint])
+  @@index([gameId, createdAt, id])
+}
+
+model Mistake {
+  id                 String      @id @default(uuid()) @db.Uuid
+  analysisId         String      @db.Uuid
+  analysis           Analysis    @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  ply                Int
+  moveNumber         Int
+  color              PlayerColor
+  fen                String
+  playedMove         String
+  bestMove           String
+  bestEvaluation     Json
+  playedEvaluation   Json
+  centipawnLoss       Int?
+  principalVariation String[]
+
+  @@unique([analysisId, ply])
 }
