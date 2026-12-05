@@ -3,12 +3,16 @@ import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import { delimiter, resolve } from 'node:path';
+import { Writable } from 'node:stream';
 import { Injectable, type OnModuleDestroy } from '@nestjs/common';
 import {
   AnalyzerError, type AnalyzerResult, type AnalysisScope, type AnalysisSettings,
   contractVersion, parseAnalyzerOutput,
 } from './analysis-contract.js';
 import { readAnalysisConfig } from './analysis-config.js';
+
+const cancellationGraceMs = 1_000;
+const cancelledExitCode = 5;
 
 interface EngineTarget {
   executable?: string;
@@ -79,28 +83,45 @@ export class PythonAnalyzer implements OnModuleDestroy {
     if (signal.aborted) throw new AnalyzerError('analysis_cancelled');
 
     const input = JSON.stringify({ version: contractVersion, pgn, side: scope === 'both' ? undefined : scope, settings });
-    const output = await this.execute(target.executable, input, signal);
+    const output = await this.execute('--json-input', target.executable, input, signal);
     return parseAnalyzerOutput(output, scope, settings);
   }
 
-  private execute(executable: string, input: string, signal: AbortSignal): Promise<string> {
+  async puzzle(request: object, cancellation: AbortSignal, target?: EngineTarget): Promise<unknown> {
+    if (process.platform === 'win32' || (target && !target.executable)) {
+      throw new AnalyzerError('analyzer_unavailable');
+    }
+    const signal = AbortSignal.any([cancellation, this.shutdown.signal]);
+    if (signal.aborted) throw new AnalyzerError('analysis_cancelled');
+    const output = await this.execute('--puzzle-json', target?.executable, JSON.stringify(request), signal);
+    try {
+      return JSON.parse(output);
+    } catch {
+      throw new AnalyzerError('invalid_analyzer_output');
+    }
+  }
+
+  private execute(mode: string, executable: string | undefined, input: string, signal: AbortSignal): Promise<string> {
     return new Promise((accept, reject) => {
       const child = spawn(
         this.config.pythonExecutable,
-        ['-I', '-X', 'utf8', '-m', 'chessreplay_analysis.cli', '--json-input', '--stockfish', executable],
+        ['-I', '-X', 'utf8', '-m', 'chessreplay_analysis.cli', mode, '--control-fd', '3',
+          ...(executable ? ['--stockfish', executable] : [])],
         {
           cwd: this.config.directory,
           detached: true,
           shell: false,
-          stdio: ['pipe', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
           env: { PATH: process.env.PATH },
         },
       );
+      const control = child.stdio[3];
       const stdout: Buffer[] = [];
       let stdoutBytes = 0;
       let stderrBytes = 0;
       let failure: AnalyzerError | undefined;
       let inputFailed = false;
+      let fallback: NodeJS.Timeout | undefined;
 
       const killGroup = () => {
         if (child.pid === undefined) return;
@@ -111,12 +132,13 @@ export class PythonAnalyzer implements OnModuleDestroy {
         }
       };
 
-      const stop = (error: AnalyzerError) => {
-        if (failure) return;
+      const forceStop = () => {
+        clearTimeout(fallback);
+        fallback = undefined;
         const cleanupError = killGroup();
-        failure = cleanupError ?? error;
-        child.stdin.destroy();
         if (cleanupError) {
+          failure = cleanupError;
+          child.stdin.destroy();
           // A failed signal must not leave the HTTP request waiting for the child to exit.
           cleanup();
           child.stdout.destroy();
@@ -125,10 +147,22 @@ export class PythonAnalyzer implements OnModuleDestroy {
           reject(cleanupError);
         }
       };
+      const stop = (error: AnalyzerError) => {
+        if (failure) return;
+        failure = error;
+        if (!(control instanceof Writable) || control.destroyed) {
+          forceStop();
+          return;
+        }
+        fallback = setTimeout(forceStop, cancellationGraceMs);
+        control.end('cancel\n');
+      };
       const abort = () => stop(new AnalyzerError('analysis_cancelled'));
       const timer = setTimeout(() => stop(new AnalyzerError('analyzer_timeout')), this.config.timeoutMs);
       const cleanup = () => {
         clearTimeout(timer);
+        clearTimeout(fallback);
+        control?.destroy();
         signal.removeEventListener('abort', abort);
       };
 
@@ -143,12 +177,17 @@ export class PythonAnalyzer implements OnModuleDestroy {
         if (stderrBytes > this.config.stderrBytes) stop(new AnalyzerError('analyzer_output_limit'));
       });
       const brokenStream = () => stop(new AnalyzerError('analyzer_failed'));
+      control?.on('error', () => { if (failure && fallback) forceStop(); });
       child.stdin.on('error', () => { inputFailed = true; });
       child.stdout.on('error', brokenStream);
       child.stderr.on('error', brokenStream);
       child.once('error', () => stop(new AnalyzerError('analyzer_unavailable')));
       child.once('close', (code) => {
         cleanup();
+        if (failure && code === cancelledExitCode) {
+          reject(failure);
+          return;
+        }
         if (failure || code !== 0 || inputFailed) {
           const cleanupError = killGroup();
           const reason = code === 2 ? 'invalid_pgn' : code === 4 ? 'analyzer_timeout' : 'analyzer_failed';
@@ -163,8 +202,8 @@ export class PythonAnalyzer implements OnModuleDestroy {
       });
 
       signal.addEventListener('abort', abort, { once: true });
+      child.stdin.end(input, 'utf8');
       if (signal.aborted) abort();
-      else child.stdin.end(input, 'utf8');
     });
   }
 }

@@ -6,6 +6,7 @@ import chess
 import chess.engine
 import chess.pgn
 
+from .cancellation import Cancellation
 from .engine import EngineFailure, Evaluation, open_stockfish, search
 from .pgn import positions
 from .settings import AnalysisSettings
@@ -50,12 +51,13 @@ def analyze(
     executable: str,
     settings: AnalysisSettings,
     side: chess.Color | None = None,
+    cancellation: Cancellation | None = None,
 ) -> Analysis:
     limit = chess.engine.Limit(depth=settings.depth, time=settings.time_seconds)
     mistakes: list[Mistake] = []
     count = 0
 
-    with open_stockfish(executable, settings) as engine:
+    with open_stockfish(executable, settings, cancellation) as engine:
         engine_version = engine.id.get("name")
         if not engine_version or not engine_version.strip():
             raise EngineFailure("Stockfish did not identify itself")

@@ -5,6 +5,7 @@ import {
   AnalyzerError, type AnalyzerErrorCode, type AnalysisScope, type AnalysisSettings, contractVersion,
 } from './analysis-contract.js';
 import { AnalysisRepository } from './analysis.repository.js';
+import { AnalysisSlots } from './analysis-slots.js';
 import { PythonAnalyzer } from './python-analyzer.js';
 
 type AnalysisErrorCode = AnalyzerErrorCode | 'game_not_found' | 'analysis_not_found' |
@@ -27,12 +28,11 @@ async function database<T>(operation: Promise<T>): Promise<T> {
 
 @Injectable()
 export class AnalyzeGame {
-  private active = 0;
-
   constructor(
     private readonly games: GamesRepository,
     private readonly analyses: AnalysisRepository,
     private readonly analyzer: PythonAnalyzer,
+    private readonly slots: AnalysisSlots,
   ) {}
 
   async execute(gameId: string, scope: AnalysisScope, settings: AnalysisSettings, signal: AbortSignal) {
@@ -49,9 +49,8 @@ export class AnalyzeGame {
       throw new AnalysisError('analysis_running', existing.id);
     }
     if (signal.aborted) throw new AnalysisError('analysis_cancelled');
-    if (this.active >= this.analyzer.config.concurrency) throw new AnalysisError('analysis_capacity_reached');
-
-    this.active++;
+    const release = this.slots.acquire();
+    if (!release) throw new AnalysisError('analysis_capacity_reached');
     try {
       const claim = await database(this.analyses.claim(
         gameId, scope, fingerprint, settings, this.analyzer.config.timeoutMs + 30_000,
@@ -85,7 +84,7 @@ export class AnalyzeGame {
         throw new AnalysisError(code, id);
       }
     } finally {
-      this.active--;
+      release();
     }
   }
 

@@ -116,7 +116,7 @@ function evaluation(value: unknown): Evaluation {
   return invalidOutput();
 }
 
-function uci(value: unknown): value is string {
+export function isUciMove(value: unknown): value is string {
   return typeof value === 'string' && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(value) &&
     value.slice(0, 2) !== value.slice(2, 4);
 }
@@ -139,9 +139,9 @@ function readCandidate(value: unknown, scope: AnalysisScope, settings: AnalysisS
   const { ply, move_number: moveNumber, color, fen, played_move: playedMove, best_move: bestMove,
     centipawn_loss: centipawnLoss, principal_variation: variation } = value;
   if (!integer(ply, 1) || !integer(moveNumber, 1) || (color !== 'white' && color !== 'black') ||
-      (scope !== 'both' && scope !== color) || !validFen(fen, color, moveNumber) || !uci(playedMove) ||
-      !uci(bestMove) || bestMove === playedMove || !Array.isArray(variation) ||
-      !variation.every(uci) || variation[0] !== bestMove ||
+      (scope !== 'both' && scope !== color) || !validFen(fen, color, moveNumber) || !isUciMove(playedMove) ||
+      !isUciMove(bestMove) || bestMove === playedMove || !Array.isArray(variation) ||
+      !variation.every(isUciMove) || variation[0] !== bestMove ||
       JSON.stringify(readSettings(value.settings, false)) !== JSON.stringify(settings)) return invalidOutput();
   const bestEvaluation = evaluation(value.best_evaluation);
   const playedEvaluation = evaluation(value.played_evaluation);

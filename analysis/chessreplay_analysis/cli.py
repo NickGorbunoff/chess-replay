@@ -6,16 +6,21 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .analyzer import analyze
+from .cancellation import AnalysisCancelled, Cancellation
 from .engine import EngineFailure, EngineTimeout
 from .pgn import InputError, parse_game, player_side
+from .puzzles import puzzle_request
 from .settings import read_settings
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Analyze one completed standard chess game")
     parser.add_argument("input", nargs="?", default="-", help="Input file, or - for stdin")
-    parser.add_argument("--json-input", action="store_true", help="Read a version 1 JSON request")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--json-input", action="store_true", help="Read a version 1 JSON request")
+    mode.add_argument("--puzzle-json", action="store_true", help="Read a version 1 puzzle request")
     parser.add_argument("--stockfish", default=os.getenv("STOCKFISH_PATH", "stockfish"))
+    parser.add_argument("--control-fd", type=int, help=argparse.SUPPRESS)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--side", choices=["white", "black"])
     selection.add_argument("--player", help="Match a White or Black PGN header")
@@ -52,10 +57,19 @@ def _request(text: str) -> tuple[str, str | None, str | None, dict[str, object]]
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    cancellation = Cancellation()
+    if args.control_fd is not None:
+        cancellation.watch(args.control_fd)
     try:
         text = (
             sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
         )
+        cancellation.check()
+        if args.puzzle_json:
+            result = puzzle_request(text, args.stockfish, cancellation)
+            cancellation.check()
+            print(json.dumps(asdict(result), allow_nan=False))
+            return 0
         pgn, side, player, values = _request(text) if args.json_input else (text, None, None, {})
         side, player = args.side or side, args.player if args.player is not None else player
         if side is not None and player is not None:
@@ -76,23 +90,24 @@ def main(argv: list[str] | None = None) -> int:
         color = None if side is None else side == "white"
         if player is not None:
             color = player_side(game, player)
+        analysis = analyze(game, args.stockfish, settings, color, cancellation)
+        cancellation.check()
     except (InputError, OSError, UnicodeError) as error:
         print(f"Input error: {error}", file=sys.stderr)
         return 2
-
-    try:
-        result = analyze(game, args.stockfish, settings, color)
     except EngineTimeout as error:
         print(f"Engine timeout: {error}", file=sys.stderr)
         return 4
     except EngineFailure as error:
         print(f"Engine error: {error}", file=sys.stderr)
         return 3
+    except AnalysisCancelled:
+        return 5
     except KeyboardInterrupt:
         print("Analysis interrupted", file=sys.stderr)
         return 130
 
-    print(json.dumps(asdict(result), allow_nan=False))
+    print(json.dumps(asdict(analysis), allow_nan=False))
     return 0
 
 
