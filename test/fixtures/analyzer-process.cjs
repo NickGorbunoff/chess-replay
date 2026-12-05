@@ -1,4 +1,5 @@
 const { spawn } = require('node:child_process');
+const { Socket } = require('node:net');
 const { writeFileSync } = require('node:fs');
 
 let input = '';
@@ -8,10 +9,22 @@ process.stdin.on('end', () => {
   const request = JSON.parse(input);
   const fields = request.pgn.split('|');
   switch (fields[0]) {
+    case 'cooperate':
     case 'hang': {
       const descendant = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
       writeFileSync(fields[1], JSON.stringify({ python: process.pid, descendant: descendant.pid }));
-      setInterval(() => {}, 1000);
+      if (fields[0] === 'cooperate') {
+        const control = new Socket({ fd: 3, readable: true, writable: false });
+        let command = '';
+        control.on('data', chunk => { command += chunk; });
+        control.once('end', () => {
+          if (command !== 'cancel\n') return;
+          descendant.once('exit', () => { process.exitCode = 5; });
+          descendant.kill();
+        });
+      } else {
+        setInterval(() => {}, 1000);
+      }
       break;
     }
     case 'stdout': process.stdout.write('x'.repeat(2048)); break;

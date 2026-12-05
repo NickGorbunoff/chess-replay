@@ -202,3 +202,28 @@ test('validates candidate fields, move syntax, settings, and mate score represen
     assert.throws(() => parse({ ...output, ...patch }), { code: 'invalid_analyzer_output' });
   }
 });
+
+test('requests cooperative cancellation and waits for Python to stop its descendant', async (t) => {
+  const { analyzer, directory } = await makeAnalyzer(t);
+  const controller = new AbortController();
+  const file = join(directory, 'cooperative-pids.json');
+  const pending = analyzer.run(target, `cooperate|${file}`, 'both', settings, controller.signal);
+  const expected = assert.rejects(pending, { code: 'analysis_cancelled' });
+  try {
+    const { python, descendant } = await waitForPids(file);
+    const kill = process.kill;
+    let forced = false;
+    t.mock.method(process, 'kill', (pid, code) => {
+      if (pid === -python && code === 'SIGKILL') forced = true;
+      return kill(pid, code);
+    });
+    controller.abort();
+    await expected;
+    await assertStopped(descendant);
+    await assertStopped(python);
+    assert.equal(forced, false);
+  } finally {
+    controller.abort();
+    await expected;
+  }
+});

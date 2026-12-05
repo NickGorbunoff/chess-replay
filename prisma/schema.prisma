@@ -90,5 +90,36 @@ model Mistake {
   centipawnLoss       Int?
   principalVariation String[]
 
+  puzzles            Puzzle[]
+
+
   @@unique([analysisId, ply])
+}
+
+enum PuzzleStatus {
+  VALIDATING
+  READY
+  REJECTED
+}
+
+model Puzzle {
+  id                 String       @id @default(uuid()) @db.Uuid
+  mistakeId          String       @db.Uuid
+  mistake            Mistake      @relation(fields: [mistakeId], references: [id], onDelete: Cascade)
+  fingerprint        String
+  status             PuzzleStatus
+  initialFen         String
+  color              PlayerColor
+  playedMove         String
+  solution           String?
+  principalVariation String[]     @default([])
+  settings           Json
+  engineVersion      String?
+  rejectionReason    String?
+  attemptId          String       @db.Uuid
+  leaseUntil         DateTime     @db.Timestamptz(3)
+  createdAt          DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@unique([mistakeId, fingerprint])
+  @@index([status, id])
 }
