@@ -59,13 +59,34 @@ docker compose stop postgres-test
 ## Game persistence
 
 - Prisma generates an internal UUID for each inserted game. PostgreSQL stores it as a native UUID primary key. External game IDs are text because their format depends on the provider.
-- The Chess.com client prefers the normalized game UUID. When it is missing, the fallback is `url:` followed by the canonical Chess.com game URL, with the query and fragment removed. The repository takes the final external ID as input. If a record later gains a UUID, resolving the earlier URL-based identity is a separate importer concern.
-- The unique index on `(provider, externalGameId)` enforces one row per source identity. A check followed by an insert would allow two callers to observe the same missing row. The repository inserts only the fields from `NewGame` using Prisma `createManyAndReturn` with `skipDuplicates`.
-- When an insert conflicts with a concurrent import, PostgreSQL resolves the conflict first. The repository reads the stored row in a separate statement so it can see the committed winner. Duplicate requests return that row with its original PGN, metadata, and timestamps. If the winning write rolls back, a competing insert can succeed.
+- The Chess.com client prefers the normalized game UUID. When it is missing, the fallback is `url:` followed by the canonical Chess.com game URL, with the query and fragment removed. Equivalent URL-only and UUID copies in an archive use one selection slot.
+- PostgreSQL enforces a unique external ID per provider and a unique owner for every registered Chess.com URL. The importer reconciles both keys in a short serializable transaction and retries transient write conflicts. A later UUID updates the existing external ID while the internal ID, PGN, metadata, timestamps, and linked analyses stay intact. A later URL-only import still finds the game. A UUID seen with another URL registers that URL as an alias when it is unclaimed. Other providers continue to deduplicate by external ID alone.
+- If the incoming UUID and URL resolve to different games, or a known URL is paired with a different UUID, the API returns HTTP 409 with `game_identity_conflict`. Both games and their links are preserved. Review the identities before attempting any data repair.
+
+### Upgrading an existing database
+
+The `20261205000000_chesscom_game_urls` migration backfills Chess.com URL aliases from stored canonical URLs. It stops before backfilling if historical rows share the same URL. PostgreSQL rolls back the migration, and the error identifies a conflicting URL and its Game IDs. This query lists all such groups:
+
+```sql
+SELECT "sourceUrl", array_agg("id" ORDER BY "id") AS "gameIds"
+FROM "Game"
+WHERE "provider" = 'chess.com'
+GROUP BY "sourceUrl"
+HAVING count(*) > 1;
+```
+
+Pause imports, back up the database, and inspect each group's PGN, UUID, and linked analyses. Establish which internal ID to retain and how to preserve all linked data before approving any manual reconciliation. The migration never chooses a survivor or changes the existing rows. Once the approved repair is complete, mark the failed migration as rolled back and redeploy:
+
+```sh
+npx prisma migrate resolve --rolled-back 20261205000000_chesscom_game_urls
+npx prisma migrate deploy
+```
 
 ## Chess.com API client
 
 The client uses the [Chess.com Published-Data API](https://www.chess.com/news/view/published-data-api). It fetches the archive index, then reads monthly archives sequentially from newest to oldest. It selects a completed standard rapid, blitz, or bullet game that includes the requested player and has PGN. Within a month, it compares end times and breaks ties by external game ID.
+
+A positive archive `end_time` and a decisive or drawn PGN movetext result (`1-0`, `0-1`, or `1/2-1/2`) are required. If a PGN `Result` header exists, it must agree with the movetext marker. Trailing PGN comments are ignored for this check. Games with missing completion data, an unfinished `*` marker, or contradictory PGN results are skipped. A malformed timestamp value still fails upstream response validation. The importer leaves full PGN and move validation to the Python analyzer.
 
 The API uses a 5-second timeout per request, a 15-second deadline for the search, and at most six monthly archive requests after the index. The timeout covers response-body reads and the deadline includes waiting for other requests in the same process. The default User-Agent is `ChessReplay/0.1`. Set `CHESSCOM_USER_AGENT` to override it. The client does not retry or follow redirects.
 
@@ -110,6 +131,7 @@ Application errors contain a machine-readable `code` and a public `message`. Mal
 | --- | --- | --- |
 | 400 | `invalid_input` | Invalid username, limit, cursor, or game ID |
 | 404 | `player_not_found`, `game_not_found` | Missing Chess.com archive index or unknown stored game |
+| 409 | `game_identity_conflict` | Chess.com UUID and URL do not identify one stored game. Earlier confirmed writes appear in `progress`. |
 | 502 | `upstream_server_error`, `upstream_http_error`, `invalid_upstream_response`, `network_error` | Chess.com request failed, including when a listed month is missing |
 | 503 | `rate_limited`, `database_error` | Chess.com returned 429 or a database operation failed |
 | 504 | `request_timeout` | A request timed out or the deadline expired before the index was read |
@@ -237,7 +259,7 @@ pytest -m 'not integration'
 STOCKFISH_PATH="$(command -v stockfish)" pytest -m integration
 ```
 
-The engine integration tests skip if no executable can be found. Tests use local PGN fixtures and never call Chess.com.
+The engine integration tests skip when Stockfish is absent and `STOCKFISH_PATH` is unset. An explicitly configured missing binary fails the tests. Tests use local PGN fixtures and never call Chess.com.
 
 Searching every position can be CPU-intensive. A position needs one or two searches, each bounded by the search budget plus its timeout allowance. UCI startup, configuration, and shutdown add their own overhead. Hash size limits the main hash table, while total engine memory includes binaries, evaluation assets, and other overhead. A strict whole-game wall-clock limit is not implemented.
 
@@ -317,3 +339,38 @@ curl --fail-with-body "http://127.0.0.1:3000/analyses/$analysis_id"
 ```
 
 `npm test` exercises the adapter with a subprocess fixture. `npm run test:integration` uses real PostgreSQL and mocked analyzer results. Use `RUN_REAL_ANALYZER=1 npm run test:integration` after installing the analyzer to also run the REST smoke test with real Python and Stockfish. Run `pytest` from the activated Python environment for both the standalone unit and real-engine tests.
+
+### Reproduce the CI checks locally
+
+Use Node.js 24, Python 3.14, and Stockfish 19. CI uses the Linux x86-64 binary from [the official Stockfish 19 release](https://github.com/official-stockfish/Stockfish/releases/tag/sf_19) and verifies its SHA-256 before extracting it. On macOS, use the macOS binary or the Homebrew installation above and confirm the version.
+
+From the project root in Bash:
+
+```sh
+set -euo pipefail
+npm ci
+npm run prisma:validate
+npm test
+
+export STOCKFISH_PATH="${STOCKFISH_PATH:-$(command -v stockfish)}"
+"$STOCKFISH_PATH" --version | grep -E '^Stockfish 19([[:space:]]|$)'
+(
+  cd analysis
+  python3.14 -m venv .venv
+  .venv/bin/python -m pip install -c constraints.txt -e '.[dev]'
+  .venv/bin/ruff check .
+  .venv/bin/ruff format --check .
+  .venv/bin/mypy
+  .venv/bin/pytest -m 'not integration'
+  .venv/bin/pytest -m integration
+)
+
+docker compose up -d --wait postgres-test
+export TEST_DATABASE_URL=postgresql://chessreplay_test:chessreplay_test@127.0.0.1:55432/chessreplay_test_admin
+export RUN_REAL_ANALYZER=1 ANALYZER_DIRECTORY="$PWD/analysis" ANALYZER_PYTHON="$PWD/analysis/.venv/bin/python"
+report=$(mktemp)
+node --test --test-reporter=tap test/games.integration.test.js | tee "$report"
+grep -Eq '^ok [0-9]+ - real Python and Stockfish analysis through REST$' "$report"
+```
+
+The PostgreSQL run verifies a clean migration, a populated upgrade, rollback on historical duplicates, and the real REST analyzer. The last check requires the named smoke test to pass. Skipping it fails the CI step.

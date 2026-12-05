@@ -21,9 +21,17 @@ model Game {
   updatedAt      DateTime @updatedAt @db.Timestamptz(3)
 
   analyses       Analysis[]
-
+  chessComUrls   ChessComGameUrl[]
 
   @@unique([provider, externalGameId])
+}
+
+model ChessComGameUrl {
+  url    String @id
+  gameId String @db.Uuid
+  game   Game   @relation(fields: [gameId], references: [id], onDelete: Cascade)
+
+  @@index([gameId])
 }
 
 enum AnalysisStatus {
