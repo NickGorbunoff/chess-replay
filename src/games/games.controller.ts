@@ -3,7 +3,7 @@ import {
   Param, Post, Query, ServiceUnavailableException,
 } from '@nestjs/common';
 import { ChessComError, normalizeChessComUsername } from './chesscom/chesscom.client.js';
-import { GamesRepository, type GameCursor } from './games.repository.js';
+import { GameIdentityConflictError, GamesRepository, type GameCursor } from './games.repository.js';
 import { ImportGames, ImportPersistenceError } from './import-games.js';
 
 const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -90,6 +90,13 @@ export class GamesController {
         throw new HttpException({ code: error.code, message }, status);
       }
       if (error instanceof ImportPersistenceError) {
+        if (error.cause instanceof GameIdentityConflictError) {
+          throw new HttpException({
+            code: 'game_identity_conflict',
+            message: error.cause.message,
+            progress: error.progress,
+          }, 409);
+        }
         throw new ServiceUnavailableException({
           code: 'database_error',
           message: 'Could not persist all selected games',

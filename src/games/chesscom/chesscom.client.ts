@@ -36,7 +36,7 @@ export interface ChessComArchivedGame {
   pgn?: string;
   rules: string;
   time_class: string;
-  end_time: number;
+  end_time?: number;
   white: { username: string };
   black: { username: string };
 }
@@ -91,8 +91,8 @@ function parseGame(value: unknown, index: number): ChessComArchivedGame {
   if (!url || !whiteUsername || !blackUsername ||
       typeof rules !== 'string' || !rules.trim() ||
       typeof time_class !== 'string' || !time_class.trim() ||
-      typeof end_time !== 'number' || !Number.isSafeInteger(end_time) ||
-      end_time <= 0 || !Number.isFinite(new Date(end_time * 1000).getTime()) ||
+      (end_time != null && (typeof end_time !== 'number' || !Number.isSafeInteger(end_time) ||
+        end_time < 0 || !Number.isFinite(new Date(end_time * 1000).getTime()))) ||
       (pgn != null && typeof pgn !== 'string') ||
       (uuid != null && (typeof uuid !== 'string' || !uuidPattern.test(uuid)))) {
     throw invalidGame();
@@ -104,15 +104,35 @@ function parseGame(value: unknown, index: number): ChessComArchivedGame {
     pgn: pgn ?? undefined,
     rules,
     time_class,
-    end_time,
+    end_time: end_time ?? undefined,
     white: { username: whiteUsername },
     black: { username: blackUsername },
   };
 }
 
+function hasCompletedResult(pgn: string): boolean {
+  let declaredResult: string | undefined;
+  let consistent = true;
+  // Strip PGN tags and comments to inspect only the terminal movetext marker.
+  const movetext = pgn.replace(
+    /\[([a-zA-Z0-9_]+)[ \t]+"((?:[^"\\\r\n]|\\.)*)"[ \t]*\]|\{[^}]*\}|;[^\r\n]*|^%[^\r\n]*/gm,
+    (_, tag: string | undefined, value: string | undefined) => {
+      if (tag === 'Result') {
+        consistent &&= declaredResult === undefined || declaredResult === value;
+        declaredResult = value;
+      }
+      return ' ';
+    },
+  ).trim();
+  const result = /\s(1-0|0-1|1\/2-1\/2)$/.exec(movetext)?.[1];
+  return consistent && result !== undefined && !movetext.includes('{') &&
+    (declaredResult === undefined || declaredResult === result);
+}
+
 function toEligibleGame(game: ChessComArchivedGame, player: string): NewGame | undefined {
-  const { pgn, white, black } = game;
-  if (game.rules !== 'chess' || !eligibleTimeClasses.has(game.time_class) || !pgn?.trim() ||
+  const { pgn, white, black, end_time: endedAt } = game;
+  if (game.rules !== 'chess' || !eligibleTimeClasses.has(game.time_class) || !endedAt ||
+      !pgn || !hasCompletedResult(pgn) ||
       (white.username !== player && black.username !== player)) return undefined;
 
   return {
@@ -122,7 +142,7 @@ function toEligibleGame(game: ChessComArchivedGame, player: string): NewGame | u
     pgn,
     whiteUsername: white.username,
     blackUsername: black.username,
-    endedAt: new Date(game.end_time * 1000),
+    endedAt: new Date(endedAt * 1000),
   };
 }
 
@@ -206,7 +226,6 @@ export class ChessComClient {
     const deadline = AbortSignal.timeout(this.deadlineMs);
     const months = await this.getArchiveMonths(player, deadline);
     const games: NewGame[] = [];
-    const seen = new Set<string>();
 
     for (const month of months.slice(0, this.maxArchives)) {
       let archive;
@@ -220,14 +239,34 @@ export class ChessComClient {
       }
 
       const candidates = archive.flatMap((game) => toEligibleGame(game, player) ?? []);
+      const uuidByUrl = new Map<string, string>();
+      for (const game of candidates) {
+        if (game.externalGameId.startsWith('url:')) continue;
+        const uuid = uuidByUrl.get(game.sourceUrl);
+        if (uuid && uuid !== game.externalGameId) {
+          throw invalidResponse('Chess.com returned conflicting UUIDs for one game URL');
+        }
+        uuidByUrl.set(game.sourceUrl, game.externalGameId);
+      }
+      for (const game of candidates) {
+        game.externalGameId = uuidByUrl.get(game.sourceUrl) ?? game.externalGameId;
+      }
       candidates.sort((a, b) => {
         const byEndTime = b.endedAt.getTime() - a.endedAt.getTime();
         if (byEndTime || a.externalGameId === b.externalGameId) return byEndTime;
         return a.externalGameId < b.externalGameId ? -1 : 1;
       });
       for (const game of candidates) {
-        if (seen.has(game.externalGameId)) continue;
-        seen.add(game.externalGameId);
+        const sameUrl = games.find((selected) => selected.sourceUrl === game.sourceUrl);
+        const sameId = games.find((selected) => selected.externalGameId === game.externalGameId);
+        if (sameUrl && sameUrl.externalGameId !== game.externalGameId &&
+            !game.externalGameId.startsWith('url:')) {
+          if (!sameUrl.externalGameId.startsWith('url:')) {
+            throw invalidResponse('Chess.com returned conflicting UUIDs for one game URL');
+          }
+          if (!sameId) sameUrl.externalGameId = game.externalGameId;
+        }
+        if (sameUrl || sameId) continue;
         games.push(game);
         if (games.length === limit) return { games, scanStatus: 'complete' };
       }

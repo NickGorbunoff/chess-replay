@@ -99,7 +99,7 @@ after(async () => {
 
 function game(externalGameId) {
   return {
-    provider: 'chess.com',
+    provider: 'test-fixture',
     externalGameId,
     sourceUrl: 'https://example.test/games/live/123456789',
     pgn,
@@ -358,7 +358,7 @@ test('repeated imports return the same IDs and leave stored PGN, timestamps, and
   const first = await importGames({ username });
   const [id] = first.gameIds;
   const before = await request(`/games/${id}`);
-  mockArchives(username, { '2026/11': [{ ...entry, pgn: 'changed', black: { username: 'replacement' } }] });
+  mockArchives(username, { '2026/11': [{ ...entry, pgn: entry.pgn + ' {Edited}', black: { username: 'replacement' } }] });
 
   const second = await importGames({ username });
   assert.deepEqual(second, { ...first, importedCount: 0, existingCount: 1 });
@@ -747,4 +747,193 @@ test('real Python and Stockfish analysis through REST', { skip: process.env.RUN_
   assert.match(details.engineVersion, /stockfish/i);
   assert.equal(details.positions, 3);
   assert.ok(details.mistakes.some((mistake) => mistake.ply === 6 && mistake.playedEvaluation.kind === 'mate'));
+});
+
+for (const initiallyHasUuid of [false, true]) {
+  const order = initiallyHasUuid ? 'uuid-first' : 'url-first';
+  test(`reconciles ${order} imports without changing the stored game or analysis links`, async (t) => {
+    const username = `identity_${order}`;
+    const entry = archiveGame(username, initiallyHasUuid ? 870001 : 870002, 40);
+    const withoutUuid = { ...entry, uuid: undefined };
+    mockArchives(username, { '2026/11': [initiallyHasUuid ? entry : withoutUuid] });
+    const first = await importGames({ username });
+    assert.equal(first.importedCount, 1);
+    const [id] = first.gameIds;
+    const before = await request(`/games/${id}`);
+    mockAnalyzer(t);
+    const analysis = await analyze(id, {});
+
+    const next = initiallyHasUuid ? withoutUuid : entry;
+    mockArchives(username, { '2026/11': [{
+      ...next, pgn: next.pgn + '\n{Changed PGN}', black: { username: 'different_opponent' },
+    }] });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const repeated = await importGames({ username });
+      assert.deepEqual(repeated.gameIds, [id]);
+      assert.equal(repeated.existingCount, 1);
+      assert.equal(repeated.importedCount, 0);
+    }
+    const after = await request(`/games/${id}`);
+    assert.deepEqual(after, { ...before, externalGameId: entry.uuid });
+    assert.equal(await client.game.count({ where: { provider: 'chess.com', whiteUsername: username } }), 1);
+    assert.equal((await request(`/analyses/${analysis.id}`)).gameId, id);
+  });
+}
+
+function providerGame(entry, withUuid = true) {
+  return {
+    ...game('unused'), provider: 'chess.com', sourceUrl: entry.url,
+    externalGameId: withUuid ? entry.uuid : `url:${entry.url}`,
+    whiteUsername: entry.white.username,
+  };
+}
+
+test('concurrent mixed-identity writes create exactly one row and do not replace original metadata', async () => {
+  const entry = archiveGame('mixed_identity', 870003, 40);
+  const versions = [providerGame(entry, false), { ...providerGame(entry), pgn: pgn + '\n{UUID payload}' }];
+  const results = await Promise.all(Array.from({ length: 10 }, (_, index) =>
+    repository.insertIfAbsentWithStatus(versions[index % 2])));
+  const [created, ...extra] = results.filter((result) => result.created);
+  assert.ok(created);
+  assert.deepEqual(extra, []);
+  assert.ok(results.every(({ game }) => game.id === created.game.id));
+  const rows = await client.game.findMany({ where: { provider: 'chess.com', sourceUrl: entry.url } });
+  assert.deepEqual(rows, [{ ...created.game, externalGameId: entry.uuid }]);
+  assert.equal(await client.chessComGameUrl.count({ where: { gameId: created.game.id } }), 1);
+});
+
+test('keeps UUID-based deduplication for a second URL and isolates other providers', async () => {
+  const entry = archiveGame('second_url', 870004, 40);
+  const input = providerGame(entry);
+  const gameA = await repository.insertIfAbsent(input);
+  const otherProvider = await repository.insertIfAbsent({ ...input, provider: 'other-provider' });
+  assert.notEqual(gameA.id, otherProvider.id);
+  const urlB = 'https://www.chess.com/game/live/870005';
+  assert.deepEqual(await repository.insertIfAbsentWithStatus({ ...input, sourceUrl: urlB }),
+    { game: gameA, created: false });
+  assert.deepEqual(await repository.insertIfAbsentWithStatus({
+    ...input, sourceUrl: urlB, externalGameId: `url:${urlB}`,
+  }), { game: gameA, created: false });
+});
+
+test('reports conflicting UUID and URL matches without changing games or linked analyses', async (t) => {
+  const username = 'conflicting_identity';
+  const first = archiveGame(username, 870006, 40);
+  const second = archiveGame(username, 870007, 41);
+  const gameA = await repository.insertIfAbsent(providerGame(first));
+  const gameB = await repository.insertIfAbsent(providerGame(second, false));
+  mockAnalyzer(t);
+  const analysis = await analyze(gameB.id, {});
+
+  mockArchives(username, { '2026/11': [{ ...first, url: second.url }] });
+  const result = await importGames({ username }, 409);
+  assert.equal(result.code, 'game_identity_conflict');
+  assert.deepEqual(result.progress.gameIds, []);
+
+  mockArchives(username, { '2026/11': [{ ...first, uuid: second.uuid }] });
+  assert.equal((await importGames({ username }, 409)).code, 'game_identity_conflict');
+  assert.deepEqual(await repository.findById(gameA.id), gameA);
+  assert.deepEqual(await repository.findById(gameB.id), gameB);
+  assert.equal((await request(`/analyses/${analysis.id}`)).gameId, gameB.id);
+  assert.equal(await client.game.count({ where: { provider: 'chess.com', whiteUsername: username } }), 2);
+  await assert.rejects(client.game.create({ data: { ...providerGame(first), externalGameId: second.uuid } }),
+    { code: 'P2002' });
+});
+
+test('imports one row per archive identity and leaves unfinished games out of PostgreSQL', async () => {
+  const username = 'archive_eligibility';
+  const first = archiveGame(username, 870008, 40, { pgn: pgn + '\n{Completed. *}\n; note\n' });
+  const older = archiveGame(username, 870009, 30);
+  const unfinished = archiveGame(username, 870010, 50, { pgn: '1. e4 *' });
+  mockArchives(username, { '2026/11': [unfinished, { ...first, uuid: undefined }, first, older] });
+  const imported = await importGames({ username, limit: 2 });
+  assert.equal(imported.importedCount, 2);
+  const rows = await client.game.findMany({ where: { provider: 'chess.com', whiteUsername: username } });
+  assert.deepEqual(rows.map(({ externalGameId }) => externalGameId).sort(), [first.uuid, older.uuid]);
+
+  const onlyUnfinished = 'only_unfinished';
+  mockArchives(onlyUnfinished, { '2026/11': [archiveGame(onlyUnfinished, 870011, 50, { pgn: '1. e4 *' })] });
+  const skipped = await importGames({ username: onlyUnfinished });
+  assert.equal(skipped.scanStatus, 'complete');
+  assert.equal(skipped.selectedCount, 0);
+  assert.equal(await client.game.count({ where: { whiteUsername: onlyUnfinished } }), 0);
+});
+
+const migrations = new URL('../prisma/migrations/', import.meta.url);
+
+async function previousSchema(t) {
+  const name = 'chessreplay_test_' + randomUUID().replaceAll('-', '');
+  await admin.query(`CREATE DATABASE "${name}"`);
+  const url = new URL(testDatabaseUrl);
+  url.pathname = '/' + name;
+  const pgClient = new pg.Client({ connectionString: url.toString() });
+  t.after(async () => {
+    try {
+      await pgClient.end();
+    } finally {
+      await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+    }
+  });
+  await pgClient.connect();
+  for (const migration of ['20261123000000_add_game', '20261204000000_add_analysis']) {
+    await pgClient.query(readFileSync(new URL(`${migration}/migration.sql`, migrations), 'utf8'));
+  }
+  return pgClient;
+}
+
+async function seedPreviousGame(pgClient, provider, externalGameId, sourceUrl) {
+  const id = randomUUID();
+  await pgClient.query(`INSERT INTO "Game" ("id", "provider", "externalGameId", "sourceUrl", "pgn",
+    "whiteUsername", "blackUsername", "endedAt", "updatedAt")
+    VALUES ($1, $2, $3, $4, $5, 'maple_knight', 'river_bishop', NOW(), NOW())`,
+  [id, provider, externalGameId, sourceUrl, pgn]);
+  return id;
+}
+
+function applyIdentityMigration(pgClient) {
+  const sql = new URL('20261205000000_chesscom_game_urls/migration.sql', migrations);
+  return pgClient.query(readFileSync(sql, 'utf8'));
+}
+
+test('backfills Chess.com aliases on the previous schema without changing Game or Analysis rows', async (t) => {
+  const previous = await previousSchema(t);
+  const sourceUrl = 'https://www.chess.com/game/live/871001';
+  const fallback = await seedPreviousGame(previous, 'chess.com', `url:${sourceUrl}`, sourceUrl);
+  await seedPreviousGame(previous, 'other-provider', `url:${sourceUrl}`, sourceUrl);
+  const uuidUrl = 'https://www.chess.com/game/live/871002';
+  const withUuid = await seedPreviousGame(previous, 'chess.com', randomUUID(), uuidUrl);
+  await previous.query(`INSERT INTO "Analysis" ("id", "gameId", "scope", "fingerprint", "status",
+      "contractVersion", "settings", "startedAt", "attemptId", "leaseUntil")
+    VALUES ($1, $2, 'BOTH', 'migration-fixture', 'COMPLETED', 1, '{}', NOW(), $3, NOW())`,
+  [randomUUID(), fallback, randomUUID()]);
+  const before = (await previous.query('SELECT * FROM "Game" ORDER BY "id"')).rows;
+  const history = (await previous.query('SELECT * FROM "Analysis"')).rows;
+
+  await applyIdentityMigration(previous);
+  assert.deepEqual((await previous.query('SELECT * FROM "Game" ORDER BY "id"')).rows, before);
+  assert.deepEqual((await previous.query('SELECT * FROM "Analysis"')).rows, history);
+  assert.deepEqual((await previous.query('SELECT * FROM "ChessComGameUrl" ORDER BY "url"')).rows,
+    [{ url: sourceUrl, gameId: fallback }, { url: uuidUrl, gameId: withUuid }]);
+});
+
+test('refuses to migrate historical Chess.com duplicates without deleting or combining existing rows', async (t) => {
+  const previous = await previousSchema(t);
+  const url = 'https://www.chess.com/game/live/871003';
+  const a = await seedPreviousGame(previous, 'chess.com', `url:${url}`, url);
+  const b = await seedPreviousGame(previous, 'chess.com', randomUUID(), url);
+  const before = (await previous.query('SELECT * FROM "Game" ORDER BY "id"')).rows;
+  try {
+    await assert.rejects(applyIdentityMigration(previous), (error) => {
+      assert.match(error.message, /duplicate canonical URL/);
+      assert.ok(error.message.includes(url));
+      assert.ok(error.detail.includes(a) && error.detail.includes(b));
+      assert.match(error.hint, /linked analyses/);
+      return true;
+    });
+  } finally {
+    await previous.query('ROLLBACK');
+  }
+  assert.deepEqual((await previous.query('SELECT * FROM "Game" ORDER BY "id"')).rows, before);
+  assert.equal((await previous.query(`SELECT to_regclass('"ChessComGameUrl"') AS alias_table`))
+    .rows[0].alias_table, null);
 });

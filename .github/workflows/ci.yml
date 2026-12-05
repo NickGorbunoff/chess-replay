@@ -45,9 +45,51 @@ jobs:
       - name: Validate Prisma schema
         run: npm run prisma:validate
 
-      - name: Check TypeScript and run health tests
+      - name: Check TypeScript and run Node.js tests
         run: npm test
 
-      - name: Run PostgreSQL integration tests
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Install analyzer dependencies
+        working-directory: analysis
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -c constraints.txt -e '.[dev]'
+
+      - name: Install and verify Stockfish 19
+        run: |
+          asset=stockfish-linux-x86-64-universal.tar.gz
+          archive="$RUNNER_TEMP/$asset"
+          curl --fail --silent --show-error --location \
+            "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/$asset" -o "$archive"
+          printf '%s  %s\n' 9defc0d4e55d49c65a6d042f3e571a39fcea499ade6dbe741b53b8c65e03611f "$archive" \
+            | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" stockfish/stockfish-linux-x86-64-universal
+          stockfish="$RUNNER_TEMP/stockfish/stockfish-linux-x86-64-universal"
+          version=$("$stockfish" --version)
+          printf '%s\n' "$version"
+          grep -Eq '^Stockfish 19([[:space:]]|$)' <<< "$version"
+          printf 'STOCKFISH_PATH=%s\n' "$stockfish" >> "$GITHUB_ENV"
+
+      - name: Check Python and run analyzer tests
+        working-directory: analysis
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/ruff format --check .
+          .venv/bin/mypy
+          .venv/bin/pytest -m 'not integration'
+          .venv/bin/pytest -m integration
+
+      - name: Run PostgreSQL integration tests and require the real analyzer smoke
         # npm test already built the app. Use the service above instead of starting Compose.
-        run: node --test test/games.integration.test.js
+        shell: bash
+        env:
+          RUN_REAL_ANALYZER: '1'
+          ANALYZER_DIRECTORY: ${{ github.workspace }}/analysis
+          ANALYZER_PYTHON: ${{ github.workspace }}/analysis/.venv/bin/python
+        run: |
+          report="$RUNNER_TEMP/games-integration.tap"
+          node --test --test-reporter=tap test/games.integration.test.js | tee "$report"
+          grep -Eq '^ok [0-9]+ - real Python and Stockfish analysis through REST$' "$report"

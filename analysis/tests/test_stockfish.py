@@ -14,11 +14,18 @@ pytestmark = pytest.mark.integration
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def test_real_stockfish_pgn_and_process_cleanup(monkeypatch):
-    executable = shutil.which(os.getenv("STOCKFISH_PATH", "stockfish"))
+@pytest.fixture(scope="module")
+def stockfish():
+    configured = os.getenv("STOCKFISH_PATH")
+    executable = shutil.which(configured if configured is not None else "stockfish")
     if executable is None:
+        if configured is not None:
+            pytest.fail("STOCKFISH_PATH does not identify an executable")
         pytest.skip("Stockfish executable unavailable")
+    return executable
 
+
+def test_real_stockfish_pgn_and_process_cleanup(monkeypatch, stockfish):
     launched = []
     popen = chess.engine.SimpleEngine.popen_uci
 
@@ -29,7 +36,7 @@ def test_real_stockfish_pgn_and_process_cleanup(monkeypatch):
 
     monkeypatch.setattr(chess.engine.SimpleEngine, "popen_uci", track_process)
     game = parse_game((FIXTURES / "opera.pgn").read_text(encoding="utf-8"))
-    result = analyze(game, executable, AnalysisSettings(depth=6, max_positions=8), chess.BLACK)
+    result = analyze(game, stockfish, AnalysisSettings(depth=6, max_positions=8), chess.BLACK)
     assert result.analyzed_positions == 8
     for mistake in result.mistakes:
         assert mistake.color == "black"
@@ -43,13 +50,9 @@ def test_real_stockfish_pgn_and_process_cleanup(monkeypatch):
     assert process.returncode.result(timeout=3) == 0
 
 
-def test_real_stockfish_detects_allowing_a_forced_mate():
-    executable = shutil.which(os.getenv("STOCKFISH_PATH", "stockfish"))
-    if executable is None:
-        pytest.skip("Stockfish executable unavailable")
-
+def test_real_stockfish_detects_allowing_a_forced_mate(stockfish):
     game = parse_game((FIXTURES / "short-mate.pgn").read_text(encoding="utf-8"))
-    result = analyze(game, executable, AnalysisSettings(depth=8, max_positions=3), chess.BLACK)
+    result = analyze(game, stockfish, AnalysisSettings(depth=8, max_positions=3), chess.BLACK)
     candidate = next(mistake for mistake in result.mistakes if mistake.ply == 6)
     assert candidate.played_move == "g8f6"
     assert candidate.best_move != candidate.played_move

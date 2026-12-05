@@ -237,3 +237,36 @@ test('serializes archive requests across simultaneous scans on the same client',
   assert.equal(requests.length, 4);
   assert.ok(results.every((result) => result.scanStatus === 'complete' && result.games.length === 1));
 });
+
+test('skips unfinished and contradictory PGNs and finds a completed game with trailing comments', async () => {
+  const games = [
+    { ...game, pgn: '1. e4 *' },
+    { ...game, pgn: '[Result "0-1"]\n\n1. e4 e5 1-0' },
+    { ...game, pgn: '[Result "1-0"]\n\n1. e4 *' },
+    { ...game, pgn: '1. e4 e5', end_time: game.end_time },
+    { ...game, end_time: undefined },
+    { ...game, end_time: 0 },
+  ];
+  const completed = { ...game, pgn: game.pgn + '{The result stands. *}\n; trailing note\n% metadata\n' };
+  const { client, calls } = mockClient([index, { games }, { games: [completed] }]);
+  const result = await client.findRecentEligibleGames(player, 1);
+  assert.equal(result.scanStatus, 'complete');
+  assert.equal(result.games[0].pgn, completed.pgn);
+  assert.equal(calls.at(-1).url, `${playerUrl}/2026/11`);
+
+  const allUnfinished = mockClient([{ archives: [index.archives[0]] }, { games }]);
+  assert.deepEqual(await allUnfinished.client.findRecentEligibleGames(player, 1), {
+    games: [], scanStatus: 'complete',
+  });
+});
+
+test('one archive uses one slot per canonical game and prefers its UUID', async () => {
+  const older = { ...game, uuid: undefined, url: 'https://www.chess.com/game/live/902', end_time: game.end_time - 1 };
+  const alias = { ...game, uuid: undefined, url: 'http://chess.com/live/game/123456789?ref=archive' };
+  for (const duplicates of [[alias, game], [game, alias]]) {
+    const { client } = mockClient([index, { games: [...duplicates, older] }]);
+    const { games } = await client.findRecentEligibleGames(player, 2);
+    assert.deepEqual(games.map(({ externalGameId }) => externalGameId),
+      [game.uuid.toLowerCase(), `url:${older.url}`]);
+  }
+});
