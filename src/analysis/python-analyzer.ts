@@ -122,11 +122,13 @@ export class PythonAnalyzer implements OnModuleDestroy {
       let failure: AnalyzerError | undefined;
       let inputFailed = false;
       let fallback: NodeJS.Timeout | undefined;
+      let groupSignaled = false;
 
       const killGroup = () => {
-        if (child.pid === undefined) return;
+        if (child.pid === undefined || groupSignaled) return;
         try {
           process.kill(-child.pid, 'SIGKILL');
+          groupSignaled = true;
         } catch (error) {
           if (!hasErrorCode(error, 'ESRCH')) return new AnalyzerError('analyzer_failed', { cause: error });
         }

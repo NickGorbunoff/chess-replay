@@ -280,7 +280,7 @@ Install Python 3.14 and Stockfish and install the analyzer into `analysis/.venv`
 | `ANALYZER_STDOUT_BYTES` | 1048576 | Maximum standard output bytes, up to 16777216 |
 | `ANALYZER_STDERR_BYTES` | 65536 | Maximum diagnostic bytes, up to 1048576 |
 
-`ANALYZER_DIRECTORY` and `ANALYZER_PYTHON` are optional. Their default and relative override paths resolve from the project root regardless of the launch directory. Setting only `ANALYZER_DIRECTORY` also changes the default Python path to that directory's `.venv/bin/python`. The adapter starts Python without a shell and sends PGN and settings as version 1 JSON through stdin. On timeout, disconnect, or shutdown it signals the POSIX process group containing Python and Stockfish. A missing group is harmless. An unexpected signal error fails the analysis. Diagnostics are drained within the byte budget and omitted from API responses and saved results.
+`ANALYZER_DIRECTORY` and `ANALYZER_PYTHON` are optional. Their default and relative override paths resolve from the project root regardless of the launch directory. Setting only `ANALYZER_DIRECTORY` also changes the default Python path to that directory's `.venv/bin/python`. The adapter starts Python without a shell and sends PGN and settings as version 2 JSON through stdin. Version 2 includes saved training assessments. On timeout, disconnect, or shutdown it signals the POSIX process group containing Python and Stockfish. A missing group is harmless. An unexpected signal error fails the analysis. Diagnostics are drained within the byte budget and omitted from API responses and saved results.
 
 ### Endpoints
 
@@ -381,143 +381,157 @@ grep -Eq '^ok [0-9]+ - real Python and Stockfish analysis through REST$' "$repor
 
 The PostgreSQL run verifies a clean migration, a populated upgrade, rollback on historical duplicates, and the real REST analyzer. The last check requires the named smoke test to pass. Skipping it fails the CI step.
 
-## Puzzle generation and training API
+## Training exercises
 
-Nest reads mistake candidates from a completed analysis. For each candidate, Python reconstructs
-the position with python-chess, checks that the side to move matches the candidate, and verifies that
-both the played and recommended moves are legal and different. Stockfish searches the full
-position, the played move alone, and all legal moves except the recommendation. Each search uses
-the same depth, time, thread, and memory limits. The recommendation must still be the best move
-and must meet both thresholds:
+The version 2 game analysis first finds mistake candidates. For each candidate, Stockfish
+discovers up to three strong moves with `MultiPV`. It then compares those moves, the played move,
+and the original recommendation in one search with the original PGN history and a clean engine
+search state. The comparison must provide complete scores at a common reported depth without upper or lower bounds.
+Each search has a one-second limit. After 25 seconds of candidate assessment, any remaining
+positions go directly to review.
 
-| Comparison | Default | Request field |
-| --- | ---: | --- |
-| Recommendation versus the played move | 150 centipawns | `minImprovementCp` |
-| Recommendation versus the strongest other move | 75 centipawns | `minMarginCp` |
+An accepted centipawn move must be within 75 cp of the best compared move and improve on the
+played move by the analysis threshold (150 cp by default). A forced win or avoidance of a forced
+loss is evaluated separately from centipawns. Several verified strong moves can be accepted.
+Each mistake keeps the comparison and its accepted UCI moves. If there are no confident answers,
+its exercise is a review with the saved lines or the original analysis as a fallback.
 
-Both thresholds accept integers from 1 to 1000. Scores are relative to the side to move. A forced
-win over a non-win or avoiding a forced loss counts as significant. Two wins or two losses by
-forced mate do not qualify on mate distance alone. Search runs at up to depth 12 and 0.25 seconds
-per search, using one thread and 16 MB of hash. These bounded searches are an estimate of whether
-the move is unique at that budget.
-
-Rejection reasons are `invalid_position`, `illegal_played_move`, `illegal_recommended_move`,
-`identical_moves`, `recommendation_changed`, `insufficient_improvement`, and `ambiguous_solution`.
-Python uses a version 1 JSON request and response for validation and move legality. The Nest adapter
-reuses the existing output limits, process-group cleanup, and local concurrency budget. Generation
-has one `ANALYZER_TIMEOUT_MS` budget for the batch, including checks between candidates. The move
-check starts Python for legality and uses the stored UCI move for comparison. It does not start
-Stockfish.
+Generation reads the saved analysis. It creates one exercise per stored mistake without invoking
+Python or Stockfish. PostgreSQL enforces a unique identity for the exercise and concurrent
+requests reuse the same row. The UI follows all generation pages automatically. Historical
+version 1 analyses generate review exercises. Run a fresh analysis to obtain graded exercises
+with multiple answers. Older puzzle rows remain in the database and keep their detail links.
+The training queue lists exercises generated with the current policy.
 
 ### Endpoints
 
-- `POST /analyses/:id/puzzles/generate` returns HTTP 200 after processing the page. The optional JSON
-  body has `limit` (1–10, default 5), `afterPly` (exclusive, default 0), and the thresholds above.
-  Candidates are visited by increasing ply. Send `nextAfterPly` as `afterPly` with the same
-  thresholds to process the next page. `null` means the last page. The response includes accepted
-  IDs for both new and existing puzzles. Reused rejections still count toward `rejectedCount`.
-  Empty pages return zero counts and empty arrays.
-- `GET /puzzles` returns HTTP 200 with `{ "puzzles": [...], "nextCursor": null }` or a UUID for the
-  next page. Supported query parameters are `gameId`, `username`, `limit` (1–100, default 20), and
-  `cursor`. Use the same filters on subsequent requests. Ordering is by ascending internal UUID,
-  with the cursor exclusive. Matching uses the normalized username of the player to move.
-- `GET /puzzles/:id` returns HTTP 200 with the puzzle's `id`, `initialFen`, `color` (`WHITE` or
-  `BLACK`), `gameId`, `playerUsername`, `ply`, `moveNumber`, and `createdAt`. The list returns
-  the same fields. Only ready puzzles appear in either endpoint.
-- `POST /puzzles/:id/check` accepts a JSON body such as `{"move":"g1f3"}`. Use lowercase UCI
-  coordinates and include the promotion piece when applicable. HTTP 200 returns `{"correct":true}`
-  for the accepted move or `{"correct":false}` for another legal move.
+- `POST /analyses/:id/puzzles/generate` requires a completed analysis. The optional JSON body
+  accepts `limit` (1–10, default 5) and an exclusive `afterPly` cursor (default 0). Candidates are
+  processed in ascending ply order. Follow `nextAfterPly` until it is null. The response includes
+  `createdCount`, `existingCount`, `reviewCount` (across both new and existing exercises on the page),
+  `puzzleIds`, and `nextAfterPly`. The legacy `rejectedCount` and `rejections` fields stay empty.
+  A partial failure includes confirmed counts in `progress` and keeps committed exercises.
+  Repeat the same request to retry. Adjust the improvement threshold on the analysis request.
+- `GET /puzzles` lists both exercise modes. Filter by `gameId` and/or `username` of the player to
+  move. Optional `limit` (1–100, default 20) and exclusive UUID `cursor` provide keyset pagination.
+  Pass the returned `nextCursor` with the same filters to read the next page.
+- `GET /puzzles/:id` returns the public metadata and `mode` (`solve` or `review`). No answer data is
+  included in list and detail responses.
+- `GET /puzzles/:id/review` returns `playedMove` and `lines` containing UCI moves, evaluations, and
+  continuations. It is available for review exercises only.
+- `POST /puzzles/:id/check` verifies legality through python-chess, then classifies the move from
+  saved results. `outcome` is `correct`, `incorrect` (a checked, weaker move), or `unrated` (a legal
+  move outside the comparison). The response also retains the boolean `correct` field. Review
+  exercises return 409 `review_only`. Invalid UCI gives 400, an illegal move gives 422, and an
+  unknown exercise gives 404. The check runs without Stockfish and reveals no other moves.
 
-Example generation response:
+### Manual verification
 
-```json
-{
-  "createdCount": 1,
-  "existingCount": 0,
-  "rejectedCount": 1,
-  "puzzleIds": ["edb44846-0282-4c7a-8fc7-c563508fe27d"],
-  "rejections": [{"ply": 24, "reason": "ambiguous_solution"}],
-  "nextAfterPly": null
-}
-```
-
-| HTTP status | Error code | Meaning |
-| --- | --- | --- |
-| 400 | `invalid_input` | Invalid UUID, cursor, username, settings, or UCI syntax |
-| 404 | `analysis_not_found`, `puzzle_not_found` | Resource is missing or the puzzle is unavailable for training |
-| 409 | `analysis_not_completed`, `puzzle_generation_running` | Analysis is incomplete or an equivalent generation has an active claim |
-| 422 | `illegal_move` | Valid UCI notation for a move that is illegal in the position |
-| 429 | `analysis_capacity_reached` | All local analyzer slots are occupied |
-| 502 | `analyzer_failed`, `invalid_analyzer_output`, `analyzer_output_limit` | Python/Stockfish failed or returned unusable output |
-| 503 | `database_error`, `analyzer_unavailable`, `analysis_cancelled` | Database or local analyzer unavailable, or execution cancelled |
-| 504 | `analyzer_timeout` | Execution exceeded the time budget |
-
-Errors have `code` and `message`. When a page fails during generation, the response also includes
-`progress` in the same shape as the success body. Progress only counts outcomes confirmed before the
-failure, and its `nextAfterPly` is null. Successfully saved outcomes remain committed. Retry the
-same page with the original settings. A failed candidate is retryable immediately if its claim was
-released, or after the lease expires if cleanup failed. Analysis status and request validation
-errors occur before page processing.
-
-### Persistence and limits
-
-The `Puzzle` table links back to `Mistake`, then to `Analysis` and `Game`. Deleting the source
-mistake cascades to its puzzles. The unique key is the mistake ID plus a fingerprint of normalized
-settings, contract version, analyzer revision, and resolved Stockfish binary identity. PostgreSQL
-uses this key to grant one claim per equivalent candidate. An attempt ID fences off an expired
-worker after a replacement claims its row. Engine execution is outside database transactions.
-Rejected candidates remain in the database with their reason and settings. The public listing
-uses the `(status, id)` index and keyset pagination.
-
-A successful attempt requires only the first move. The engine's continuation is saved for
-diagnostics and omitted from training responses, together with the played move and solution.
-The existing game and analysis endpoints still expose PGN and recommendations. This API has no
-per-user access control, and it does not persist attempts. A different engine build, analyzer
-revision, or threshold configuration can produce a separate outcome.
-
-### Manual puzzle verification
-
-Install and configure Python and Stockfish as above. From the repository root:
+Apply migrations and start the backend using the local setup above. Choose a stored game ID
+from the Games page and run:
 
 ```sh
+base=http://127.0.0.1:3000
+game_id='YOUR_STORED_GAME_UUID'
+analysis=$(curl -fsS --json '{"scope":"white"}' "$base/games/$game_id/analyze")
+analysis_id=$(printf '%s' "$analysis" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).id')
+curl -fsS --json '{"limit":10}' "$base/analyses/$analysis_id/puzzles/generate"
+curl -fsS "$base/puzzles?gameId=$game_id"
+```
+
+With a solve exercise ID and a legal UCI move, use
+`curl -fsS --json '{"move":"g1f3"}' "$base/puzzles/<id>/check"`.
+For a review exercise, request `"$base/puzzles/<id>/review"` to get its saved lines.
+
+## React frontend
+
+The frontend lives in `frontend/` with its own npm lockfile. React and React Router
+compose and route the Dashboard, Games, Game Review, and Training screens. Vite serves
+the app during development and builds static files. `react-chessboard` renders the board
+and handles pointer and touch input. `chess.js` replays PGN, reads FEN, and validates moves
+locally. Zod validates API responses at runtime. Nest remains authoritative for puzzle
+answers.
+
+`frontend/src/features/` contains page-specific UI and state. `src/app/` holds navigation
+and the selected player. `src/chess/` wraps the board and chess notation. `src/api/` holds
+response schemas, native fetch, and request hooks. Read effects abort on cleanup.
+Mutation hooks lock the request immediately and ignore results after unmounting.
+
+### Run locally
+
+Install Node.js 24 LTS and Docker. Set up Python 3.14 and Stockfish as described in
+[Python analysis prototype](#python-analysis-prototype), then run these commands from
+the repository root:
+
+```sh
+test -f .env || cp .env.example .env
+npm ci
+npm --prefix frontend ci
+docker compose up -d --wait postgres
 npx prisma migrate deploy
 npm run build
 npm start
 ```
 
-In a second shell, import a game, analyze both sides, and generate the first page:
+In a second terminal:
 
 ```sh
-base=http://127.0.0.1:3000
-imported=$(curl -fsS --json '{"username":"Hikaru","limit":5}' "$base/games/import")
-game_id=$(printf '%s' "$imported" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).gameIds[0]')
-analysis=$(curl -fsS --json '{"scope":"both","settings":{"depth":12,"max_positions":80,"threshold_cp":100}}' \
-  "$base/games/$game_id/analyze")
-analysis_id=$(printf '%s' "$analysis" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).id')
-page=$(curl -fsS --json '{"limit":10,"minImprovementCp":125,"minMarginCp":70}' \
-  "$base/analyses/$analysis_id/puzzles/generate")
-printf '%s\n' "$page"
-curl -fsS "$base/puzzles?gameId=$game_id&limit=10"
+npm --prefix frontend run dev
 ```
 
-Recent games change. If a page contains no puzzles, call generation again with its
-`nextAfterPly` as `afterPly`. If the analysis yields no usable candidate, repeat with another
-`gameIds` entry. After getting a page with a puzzle, the following commands use the analysis
-endpoint to identify a known right and wrong move for a development smoke test:
+Open [http://127.0.0.1:5173](http://127.0.0.1:5173). By default, Vite forwards requests
+under `/api` to `http://127.0.0.1:3000` and strips the prefix. For a different backend port,
+copy `frontend/.env.example` to `frontend/.env` and set `API_PROXY_TARGET`.
+`VITE_API_BASE_URL` configures the public same-origin path at build time. Keep credentials
+out of `VITE_*` environment variables because Vite exposes them to the browser.
+
+For an iPad on the same trusted local network, run
+`npm --prefix frontend run dev -- --host 0.0.0.0` and open
+`http://<dev-machine-lan-ip>:5173`. The tablet still talks to Nest through the Vite
+proxy. The development stack has no authentication and is intended for local use.
+
+### Build and test
 
 ```sh
-puzzle_id=$(printf '%s' "$page" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).puzzleIds[0]')
-puzzle=$(curl -fsS "$base/puzzles/$puzzle_id")
-ply=$(printf '%s' "$puzzle" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).ply')
-mistakes=$(curl -fsS "$base/analyses/$analysis_id")
-correct=$(printf '%s' "$mistakes" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).mistakes.find(m => m.ply === Number(process.argv[1])).bestMove' "$ply")
-incorrect=$(printf '%s' "$mistakes" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).mistakes.find(m => m.ply === Number(process.argv[1])).playedMove' "$ply")
-curl -fsS --json "{\"move\":\"$correct\"}" "$base/puzzles/$puzzle_id/check"
-curl -fsS --json "{\"move\":\"$incorrect\"}" "$base/puzzles/$puzzle_id/check"
+cd frontend
+npm ci
+npm run lint
+npm run format:check
+npm run typecheck
+npm test
+npm run build
+npx playwright install chromium
+npm run test:e2e
 ```
 
-For automated verification, use the commands in [Reproduce the CI checks locally](#reproduce-the-ci-checks-locally).
-The PostgreSQL suite uses a disposable database and includes generation, concurrent requests,
-partial failures, pagination, and response fields. The real REST smoke also validates a controlled
-puzzle and checks both answers. The Python suite includes mocked search results and separate
-Stockfish tests for white and black positions.
+Vitest and React Testing Library exercise the UI against mocked HTTP responses.
+Playwright checks the same flow in desktop Chromium, an emulated 820 × 1180 touch
+tablet, and a mobile viewport, including dragging and tapping the board. GitHub Actions runs these checks
+alongside the existing backend CI. Keep the existing backend verification commands
+in [Reproduce the CI checks locally](#reproduce-the-ci-checks-locally).
+
+Run `npm run preview` to preview the built app at `http://127.0.0.1:4173` with the same
+proxy. For production, serve `frontend/dist` with an SPA fallback to `index.html`.
+Route the configured API prefix to Nest before applying the fallback and strip the
+prefix when forwarding.
+
+### Browser smoke test with real data
+
+1. On Dashboard, enter a public Chess.com username such as `Hikaru` and select
+   **Import games**. Confirm that the stored-game total and import summary appear.
+2. Open **Games**, choose a game, and use the move arrows and **Flip board**.
+3. Choose the selected player's side and select **Start analysis**. After completion,
+   select a mistake to go back to that position and choose **Generate exercises**.
+4. Open **Training**. Play another legal move and confirm that the original board is
+   restored. Play the correct move and confirm that the solved position remains. Select
+   **Next puzzle**. For a development check, the review page shows the played and
+   recommended moves for the relevant ply. Generate exercises from more games if the
+   queue has fewer than two.
+
+The profile is a public username stored in the browser. Session counters reset when
+training is reopened. Dashboard totals traverse the existing cursor APIs. The Games
+list requests analysis history per visible game because game metadata has no analysis
+status field. Analysis and generation show a busy state and support manual history
+refresh; runs can fail or time out, and the number of usable puzzles depends on the
+game and search settings. Chromium tablet emulation covers touch and layout. Physical
+iPad Safari remains a separate verification step.

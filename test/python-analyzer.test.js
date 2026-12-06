@@ -142,8 +142,15 @@ for (const termination of ['timeout', 'cancel']) {
     });
     try {
       const pids = await waitForPids(file);
+      const kill = process.kill;
+      let signals = 0;
+      t.mock.method(process, 'kill', (pid, code) => {
+        if (pid === -pids.python && code === 'SIGKILL') signals++;
+        return kill(pid, code);
+      });
       if (termination === 'cancel') controller.abort();
       await expected;
+      assert.equal(signals, 1);
       await assertStopped(pids.python);
       await assertStopped(pids.descendant);
     } finally {
@@ -183,9 +190,10 @@ test('validates candidate fields, move syntax, settings, and mate score represen
     best_evaluation: { kind: 'cp', value: 30, winning: null },
     played_evaluation: { kind: 'mate', value: -1, winning: false },
     centipawn_loss: null, principal_variation: ['g7g6', 'h5f3'], settings,
+    training: { lines: [], accepted_moves: [] },
   };
   const output = {
-    version: 1, engine_version: 'Stockfish fixture', analyzed_positions: 3, settings, mistakes: [mistake],
+    version: 2, engine_version: 'Stockfish fixture', analyzed_positions: 3, settings, mistakes: [mistake],
   };
   const parse = (input) => parseAnalyzerOutput(JSON.stringify(input), 'black', settings);
   assert.deepEqual(parse(output).mistakes[0].playedEvaluation, { kind: 'mate', value: -1, winning: false });
@@ -193,6 +201,7 @@ test('validates candidate fields, move syntax, settings, and mate score represen
     { played_move: 'Nf6' }, { principal_variation: ['g8f6'] }, { color: 'white' },
     { fen: 'garbage' }, { ply: 0 }, { settings: {} }, { centipawn_loss: 500 },
     { played_evaluation: { kind: 'mate', value: -1, winning: true } },
+    { training: undefined }, { training: { lines: [], accepted_moves: ['g7g6'] } },
   ]) {
     assert.throws(() => parse({ ...output, mistakes: [{ ...mistake, ...patch }] }), {
       code: 'invalid_analyzer_output',

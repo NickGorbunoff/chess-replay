@@ -80,19 +80,24 @@ def search(
     if result.move != pv[0]:
         raise EngineFailure("Stockfish returned an inconsistent best move and PV")
 
+    return Search(relative_evaluation(score, board.turn), variation_uci(board, pv))
+
+
+def variation_uci(board: chess.Board, moves: Sequence[chess.Move]) -> tuple[str, ...]:
     position = board.copy(stack=False)
-    for move in pv:
+    for move in moves:
         if not position.is_legal(move):
             raise EngineFailure("Stockfish returned an illegal principal variation")
         position.push(move)
+    return tuple(move.uci() for move in moves)
 
-    relative = score.pov(board.turn)
+
+def relative_evaluation(score: chess.engine.PovScore, color: chess.Color) -> Evaluation:
+    relative = score.pov(color)
     mate = relative.mate()
     if mate is not None:
-        evaluation = Evaluation("mate", mate, relative > chess.engine.Cp(0))
-    else:
-        cp = relative.score()
-        if cp is None:
-            raise EngineFailure("Stockfish returned an unsupported evaluation")
-        evaluation = Evaluation("cp", cp)
-    return Search(evaluation, tuple(move.uci() for move in pv))
+        return Evaluation("mate", mate, relative > chess.engine.Cp(0))
+    cp = relative.score()
+    if cp is None:
+        raise EngineFailure("Stockfish returned an unsupported evaluation")
+    return Evaluation("cp", cp)

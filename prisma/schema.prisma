@@ -89,6 +89,7 @@ model Mistake {
   playedEvaluation   Json
   centipawnLoss       Int?
   principalVariation String[]
+  training           Json?
 
   puzzles            Puzzle[]
 
@@ -100,6 +101,7 @@ enum PuzzleStatus {
   VALIDATING
   READY
   REJECTED
+  REVIEW
 }
 
 model Puzzle {

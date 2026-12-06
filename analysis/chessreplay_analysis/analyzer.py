@@ -1,5 +1,6 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
+from time import monotonic
 from typing import Literal
 
 import chess
@@ -10,6 +11,7 @@ from .cancellation import Cancellation
 from .engine import EngineFailure, Evaluation, open_stockfish, search
 from .pgn import positions
 from .settings import AnalysisSettings
+from .training import TrainingAssessment, assess_training
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,7 @@ class Mistake:
     centipawn_loss: int | None
     principal_variation: tuple[str, ...]
     settings: AnalysisSettings
+    training: TrainingAssessment | None = None
 
 
 @dataclass(frozen=True)
@@ -52,10 +55,13 @@ def analyze(
     settings: AnalysisSettings,
     side: chess.Color | None = None,
     cancellation: Cancellation | None = None,
+    *,
+    include_training: bool = False,
 ) -> Analysis:
     limit = chess.engine.Limit(depth=settings.depth, time=settings.time_seconds)
     mistakes: list[Mistake] = []
     count = 0
+    training_positions: dict[int, tuple[chess.Board, chess.Move]] = {}
 
     with open_stockfish(executable, settings, cancellation) as engine:
         engine_version = engine.id.get("name")
@@ -72,6 +78,8 @@ def analyze(
                 best.evaluation, actual.evaluation, settings.threshold_cp
             )
             if candidate:
+                if include_training:
+                    training_positions[position.ply] = (board, played)
                 mistakes.append(
                     Mistake(
                         ply=position.ply,
@@ -87,4 +95,24 @@ def analyze(
                         settings=settings,
                     )
                 )
-    return Analysis(1, engine_version, count, settings, mistakes)
+        if include_training:
+            # Assess candidates after the original pass, with a clean search for each comparison.
+            training_deadline = monotonic() + 25
+            for index, mistake in enumerate(mistakes):
+                if cancellation is not None:
+                    cancellation.check()
+                board, played = training_positions[mistake.ply]
+                training = (
+                    assess_training(
+                        engine,
+                        board,
+                        played,
+                        mistake.best_move,
+                        settings.depth,
+                        settings.threshold_cp,
+                    )
+                    if monotonic() < training_deadline
+                    else TrainingAssessment()
+                )
+                mistakes[index] = replace(mistake, training=training)
+    return Analysis(2 if include_training else 1, engine_version, count, settings, mistakes)

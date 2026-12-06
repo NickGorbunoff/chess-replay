@@ -29,12 +29,12 @@ process.stdin.on('end', () => {
     }
     case 'stdout': process.stdout.write('x'.repeat(2048)); break;
     case 'stderr': process.stderr.write('x'.repeat(2048)); break;
-    case 'wrong-version': process.stdout.write('{"version":2}'); break;
+    case 'wrong-version': process.stdout.write('{"version":3}'); break;
     case 'invalid': process.stdout.write('{'); break;
     case 'exit': process.exitCode = Number(fields[1]); break;
     case 'signal': process.kill(process.pid, 'SIGKILL'); break;
     default:
-      if (!process.argv.includes('--json-input') || request.version !== 1 ||
+      if (!process.argv.includes('--json-input') || request.version !== 2 ||
           request.pgn !== '[Result "1-0"]\n\n1. e4 e5 1-0\n' ||
           request.side !== 'black' ||
           process.env.DATABASE_URL !== undefined || process.env.TEST_ANALYZER_SECRET !== undefined) {
@@ -42,7 +42,7 @@ process.stdin.on('end', () => {
         break;
       }
       process.stdout.write(JSON.stringify({
-        version: 1,
+        version: 2,
         engine_version: 'Stockfish fixture',
         settings: request.settings,
         analyzed_positions: 1,

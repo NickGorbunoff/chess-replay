@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service.js';
-import type { AnalysisScope as DbScope, Prisma } from '../generated/prisma/client.js';
+import { Prisma, type AnalysisScope as DbScope } from '../generated/prisma/client.js';
 import { type AnalysisScope, type AnalysisSettings, type AnalyzerResult, contractVersion } from './analysis-contract.js';
 
 const scopes: Record<AnalysisScope, DbScope> = { both: 'BOTH', white: 'WHITE', black: 'BLACK' };
@@ -85,6 +85,10 @@ export class AnalysisRepository {
       await transaction.mistake.createMany({
         data: result.mistakes.map((mistake) => ({
           ...mistake,
+          training: mistake.training ? {
+            accepted_moves: mistake.training.accepted_moves,
+            lines: mistake.training.lines.map((line) => ({ ...line })),
+          } : Prisma.DbNull,
           analysisId: id,
           color: mistake.color === 'white' ? 'WHITE' : 'BLACK',
         })),
@@ -113,7 +117,7 @@ export class AnalysisRepository {
   async details(id: string) {
     const row = await this.database.client.analysis.findUnique({
       where: { id },
-      select: { ...summary, mistakes: { orderBy: { ply: 'asc' }, omit: { analysisId: true } } },
+      select: { ...summary, mistakes: { orderBy: { ply: 'asc' }, omit: { analysisId: true, training: true } } },
     });
     return row && withMistakeCount(row);
   }
