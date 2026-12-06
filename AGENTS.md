@@ -3,6 +3,7 @@
 - Keep a backend-first modular monolith. Organize features by capability and keep HTTP handlers, use cases, and external I/O responsibilities clear.
 - Use strict TypeScript and Nest dependency injection. Introduce shared abstractions when concrete callers need them.
 - Validate request, configuration, and provider data at their boundaries. Keep credentials in environment variables and omit them from logs, responses, fixtures, and commits.
+- Handle or rethrow errors in every JavaScript or TypeScript `catch`. A comment or an empty statement is not error handling.
 - Use PostgreSQL constraints for data invariants. Commit reviewable Prisma migrations with future schema changes. Keep generated clients out of source control.
 - Use deterministic fixtures or stubs for external services. Test HTTP contracts at the HTTP boundary and verify database behavior against PostgreSQL when it matters.
 - Use Node.js 24 LTS and npm. Update the lockfile with dependency changes. See the README for verification commands.

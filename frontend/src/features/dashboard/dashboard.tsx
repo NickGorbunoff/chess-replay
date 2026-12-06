@@ -93,7 +93,7 @@ function Counts({ username, revision }: { username: string; revision: number }) 
 }
 
 export function Dashboard() {
-  const { username, select } = usePlayer();
+  const { username, remembered, select } = usePlayer();
   const [input, setInput] = useState(username);
   const [error, setError] = useState('');
   const [result, setResult] = useState<ImportResult>();
@@ -168,6 +168,11 @@ export function Dashboard() {
             </div>
           </form>
           {error && <Notice tone="error">{error}</Notice>}
+          {username && !remembered && (
+            <Notice>
+              The browser could not save this profile. It is selected until you reload.
+            </Notice>
+          )}
           {result && (
             <Notice tone="success">
               <strong>

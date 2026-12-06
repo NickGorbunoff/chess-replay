@@ -2,7 +2,16 @@ import { createContext, useContext, useState } from 'react';
 import type { ReactNode } from 'react';
 
 const key = 'chessreplay.player';
-const Player = createContext<{ username: string; select: (username: string) => void } | null>(null);
+interface Selection {
+  username: string;
+  remembered: boolean;
+}
+
+const Player = createContext<(Selection & { select: (username: string) => void }) | null>(null);
+
+function isStorageError(error: unknown, ...names: string[]) {
+  return error instanceof DOMException && names.includes(error.name);
+}
 
 export function normalizeUsername(value: string) {
   const username = value.trim().toLowerCase();
@@ -10,22 +19,27 @@ export function normalizeUsername(value: string) {
 }
 
 export function PlayerProvider({ children }: { children: ReactNode }) {
-  const [username, setUsername] = useState(() => {
+  const [selection, setSelection] = useState<Selection>(() => {
     try {
-      return normalizeUsername(localStorage.getItem(key) ?? '');
-    } catch {
-      return '';
+      return { username: normalizeUsername(localStorage.getItem(key) ?? ''), remembered: true };
+    } catch (error) {
+      if (!isStorageError(error, 'SecurityError')) throw error;
+      return { username: '', remembered: false };
     }
   });
-  function select(name: string) {
-    setUsername(name);
+
+  function select(username: string) {
+    let remembered = true;
     try {
-      localStorage.setItem(key, name);
-    } catch {
-      /* The selected player remains available for this tab. */
+      localStorage.setItem(key, username);
+    } catch (error) {
+      if (!isStorageError(error, 'SecurityError', 'QuotaExceededError')) throw error;
+      remembered = false;
     }
+    setSelection({ username, remembered });
   }
-  return <Player.Provider value={{ username, select }}>{children}</Player.Provider>;
+
+  return <Player.Provider value={{ ...selection, select }}>{children}</Player.Provider>;
 }
 
 export function usePlayer() {
