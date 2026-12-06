@@ -17,7 +17,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Analyze one completed standard chess game")
     parser.add_argument("input", nargs="?", default="-", help="Input file, or - for stdin")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--json-input", action="store_true", help="Read a version 1 JSON request")
+    mode.add_argument("--json-input", action="store_true", help="Read a versioned analysis request")
     mode.add_argument("--puzzle-json", action="store_true", help="Read a version 1 puzzle request")
     parser.add_argument("--stockfish", default=os.getenv("STOCKFISH_PATH", "stockfish"))
     parser.add_argument("--control-fd", type=int, help=argparse.SUPPRESS)
@@ -34,16 +34,16 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _request(text: str) -> tuple[str, str | None, str | None, dict[str, object]]:
+def _request(text: str) -> tuple[int, str, str | None, str | None, dict[str, object]]:
     try:
         value: object = json.loads(text)
     except ValueError as error:
         raise InputError("Invalid JSON request") from error
     if not isinstance(value, dict) or set(value) - {"version", "pgn", "side", "player", "settings"}:
-        raise InputError("Expected a version 1 JSON request object")
+        raise InputError("Expected a versioned JSON request object")
     version, pgn = value.get("version"), value.get("pgn")
-    if type(version) is not int or version != 1 or not isinstance(pgn, str):
-        raise InputError("Expected version 1 and a PGN string")
+    if type(version) is not int or version not in (1, 2) or not isinstance(pgn, str):
+        raise InputError("Expected version 1 or 2 and a PGN string")
     side, player = value.get("side"), value.get("player")
     if side is not None and (not isinstance(side, str) or side not in ("white", "black")):
         raise InputError("side must be white or black")
@@ -52,7 +52,7 @@ def _request(text: str) -> tuple[str, str | None, str | None, dict[str, object]]
     settings = value.get("settings", {})
     if not isinstance(settings, dict):
         raise InputError("settings must be an object")
-    return pgn, side, player, settings
+    return version, pgn, side, player, settings
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -70,7 +70,9 @@ def main(argv: list[str] | None = None) -> int:
             cancellation.check()
             print(json.dumps(asdict(result), allow_nan=False))
             return 0
-        pgn, side, player, values = _request(text) if args.json_input else (text, None, None, {})
+        version, pgn, side, player, values = (
+            _request(text) if args.json_input else (1, text, None, None, {})
+        )
         side, player = args.side or side, args.player if args.player is not None else player
         if side is not None and player is not None:
             raise InputError("Choose either a side or a player")
@@ -90,7 +92,9 @@ def main(argv: list[str] | None = None) -> int:
         color = None if side is None else side == "white"
         if player is not None:
             color = player_side(game, player)
-        analysis = analyze(game, args.stockfish, settings, color, cancellation)
+        analysis = analyze(
+            game, args.stockfish, settings, color, cancellation, include_training=version == 2
+        )
         cancellation.check()
     except (InputError, OSError, UnicodeError) as error:
         print(f"Input error: {error}", file=sys.stderr)
@@ -107,7 +111,11 @@ def main(argv: list[str] | None = None) -> int:
         print("Analysis interrupted", file=sys.stderr)
         return 130
 
-    print(json.dumps(asdict(analysis), allow_nan=False))
+    payload = asdict(analysis)
+    if version == 1:
+        for mistake in payload["mistakes"]:
+            mistake.pop("training")
+    print(json.dumps(payload, allow_nan=False))
     return 0
 
 

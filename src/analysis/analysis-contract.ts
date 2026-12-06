@@ -1,4 +1,4 @@
-export const contractVersion = 1;
+export const contractVersion = 2;
 
 export type AnalysisScope = 'both' | 'white' | 'black';
 export type PlayerColor = Exclude<AnalysisScope, 'both'>;
@@ -19,6 +19,17 @@ export type Evaluation =
   | { kind: 'cp'; value: number; winning: null }
   | { kind: 'mate'; value: number; winning: boolean };
 
+export interface TrainingLine {
+  move: string;
+  evaluation: Evaluation;
+  variation: string[];
+}
+
+export interface TrainingAssessment {
+  lines: TrainingLine[];
+  accepted_moves: string[];
+}
+
 export interface MistakeCandidate {
   ply: number;
   moveNumber: number;
@@ -30,6 +41,7 @@ export interface MistakeCandidate {
   playedEvaluation: Evaluation;
   centipawnLoss: number | null;
   principalVariation: string[];
+  training: TrainingAssessment;
 }
 
 export interface AnalyzerResult {
@@ -104,7 +116,7 @@ function invalidOutput(): never {
   throw new AnalyzerError('invalid_analyzer_output');
 }
 
-function evaluation(value: unknown): Evaluation {
+export function readEvaluation(value: unknown): Evaluation {
   if (!isRecord(value) || !integer(value.value, -2_147_483_647)) return invalidOutput();
   if (value.kind === 'cp' && value.winning === null) {
     return { kind: 'cp', value: value.value, winning: null };
@@ -134,6 +146,23 @@ function validFen(value: unknown, color: PlayerColor, moveNumber: number): value
     /^\d+$/.test(halfmoves) && /^[1-9]\d*$/.test(fullmoves) && Number(fullmoves) === moveNumber;
 }
 
+export function readTraining(value: unknown, playedMove: string): TrainingAssessment {
+  if (!isRecord(value) || !Array.isArray(value.lines) || value.lines.length > 5 ||
+      !Array.isArray(value.accepted_moves) || !value.accepted_moves.every(isUciMove)) return invalidOutput();
+
+  const lines = value.lines.map((line: unknown) => {
+    if (!isRecord(line) || !isUciMove(line.move) || !Array.isArray(line.variation) ||
+        !line.variation.every(isUciMove) || line.variation[0] !== line.move) return invalidOutput();
+    return { move: line.move, evaluation: readEvaluation(line.evaluation), variation: line.variation };
+  });
+  const moves = new Set(lines.map((line) => line.move));
+  if (moves.size !== lines.length || (moves.size && !moves.has(playedMove)) ||
+      new Set(value.accepted_moves).size !== value.accepted_moves.length ||
+      value.accepted_moves.some((move) => move === playedMove || !moves.has(move))) return invalidOutput();
+
+  return { lines, accepted_moves: value.accepted_moves };
+}
+
 function readCandidate(value: unknown, scope: AnalysisScope, settings: AnalysisSettings): MistakeCandidate {
   if (!isRecord(value)) return invalidOutput();
   const { ply, move_number: moveNumber, color, fen, played_move: playedMove, best_move: bestMove,
@@ -143,8 +172,8 @@ function readCandidate(value: unknown, scope: AnalysisScope, settings: AnalysisS
       !isUciMove(bestMove) || bestMove === playedMove || !Array.isArray(variation) ||
       !variation.every(isUciMove) || variation[0] !== bestMove ||
       JSON.stringify(readSettings(value.settings, false)) !== JSON.stringify(settings)) return invalidOutput();
-  const bestEvaluation = evaluation(value.best_evaluation);
-  const playedEvaluation = evaluation(value.played_evaluation);
+  const bestEvaluation = readEvaluation(value.best_evaluation);
+  const playedEvaluation = readEvaluation(value.played_evaluation);
   if (centipawnLoss !== null && !integer(centipawnLoss, settings.threshold_cp)) return invalidOutput();
   const bothCp = bestEvaluation.kind === 'cp' && playedEvaluation.kind === 'cp';
   if (bothCp
@@ -152,7 +181,7 @@ function readCandidate(value: unknown, scope: AnalysisScope, settings: AnalysisS
     : centipawnLoss !== null) return invalidOutput();
 
   return { ply, moveNumber, color, fen, playedMove, bestMove, bestEvaluation, playedEvaluation,
-    centipawnLoss, principalVariation: variation };
+    centipawnLoss, principalVariation: variation, training: readTraining(value.training, playedMove) };
 }
 
 export function parseAnalyzerOutput(text: string, scope: AnalysisScope, settings: AnalysisSettings): AnalyzerResult {

@@ -1,14 +1,14 @@
-import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import { AnalyzerError, type AnalyzerErrorCode } from '../analysis/analysis-contract.js';
+import { AnalyzerError, type AnalyzerErrorCode, readEvaluation, readTraining } from '../analysis/analysis-contract.js';
 import { AnalysisSlots } from '../analysis/analysis-slots.js';
 import { PythonAnalyzer } from '../analysis/python-analyzer.js';
-import { puzzleVersion, readLegality, readValidation, searchSettings, type PuzzleThresholds } from './puzzle-contract.js';
+import { puzzleVersion, readLegality } from './puzzle-contract.js';
 import { PuzzlesRepository } from './puzzles.repository.js';
 
 interface Progress {
   createdCount: number;
   existingCount: number;
+  reviewCount: number;
   rejectedCount: number;
   puzzleIds: string[];
   rejections: { ply: number; reason: string }[];
@@ -16,7 +16,7 @@ interface Progress {
 }
 
 type PuzzleErrorCode = Exclude<AnalyzerErrorCode, 'invalid_pgn'> | 'analysis_not_found' |
-  'analysis_not_completed' | 'puzzle_not_found' | 'puzzle_generation_running' |
+  'analysis_not_completed' | 'puzzle_not_found' | 'review_only' |
   'analysis_capacity_reached' | 'database_error' | 'illegal_move';
 
 export class PuzzleError extends Error {
@@ -50,98 +50,31 @@ export class PuzzlesService {
     private readonly slots: AnalysisSlots,
   ) {}
 
-  async generate(id: string, limit: number, afterPly: number, thresholds: PuzzleThresholds, cancellation: AbortSignal) {
+  async generate(id: string, limit: number, afterPly: number, signal: AbortSignal) {
     const analysis = await database(this.puzzles.analysisStatus(id));
     if (!analysis) throw new PuzzleError('analysis_not_found');
     if (analysis.status !== 'COMPLETED') throw new PuzzleError('analysis_not_completed');
 
     const progress: Progress = {
-      createdCount: 0, existingCount: 0, rejectedCount: 0,
-      puzzleIds: [], rejections: [], nextAfterPly: null,
+      createdCount: 0, existingCount: 0, reviewCount: 0,
+      rejectedCount: 0, puzzleIds: [], rejections: [], nextAfterPly: null,
     };
-    const deadline = AbortSignal.timeout(this.analyzer.config.timeoutMs);
-    const signal = AbortSignal.any([cancellation, deadline]);
-    const assertActive = () => {
-      if (cancellation.aborted) throw new PuzzleError('analysis_cancelled');
-      if (deadline.aborted) throw new PuzzleError('analyzer_timeout');
-    };
-
     try {
       const candidates = await database(this.puzzles.candidates(id, afterPly, limit));
-      if (!candidates.length) return progress;
-      assertActive();
-      const target = await this.analyzer.prepare();
-      const settings = { version: puzzleVersion, ...thresholds, search: searchSettings };
-      const fingerprint = createHash('sha256')
-        .update(JSON.stringify([this.analyzer.config.revision, target.identity, settings]))
-        .digest('hex');
-
       for (const candidate of candidates.slice(0, limit)) {
-        assertActive();
-        const reuse = (row: Awaited<ReturnType<PuzzlesRepository['findOutcome']>>) => {
-          if (row?.status === 'READY') {
-            progress.existingCount++;
-            progress.puzzleIds.push(row.id);
-            return true;
-          }
-          if (row?.status === 'REJECTED' && row.rejectionReason) {
-            progress.rejectedCount++;
-            progress.rejections.push({ ply: candidate.ply, reason: row.rejectionReason });
-            return true;
-          }
-          return false;
-        };
-
-        const existing = await database(this.puzzles.findOutcome(candidate.id, fingerprint));
-        if (reuse(existing)) continue;
-        if (existing && existing.leaseUntil.getTime() > Date.now()) {
-          throw new PuzzleError('puzzle_generation_running');
-        }
-
-        const releaseSlot = this.acquire();
-        try {
-          const claim = await database(this.puzzles.claim(
-            candidate, fingerprint, settings, this.analyzer.config.timeoutMs + 30_000,
-          ));
-          if (!claim) {
-            if (reuse(await database(this.puzzles.findOutcome(candidate.id, fingerprint)))) continue;
-            throw new PuzzleError('puzzle_generation_running');
-          }
-
-          try {
-            assertActive();
-            const result = readValidation(await this.analyzer.puzzle({
-              operation: 'validate_puzzle', version: puzzleVersion, fen: candidate.fen,
-              color: candidate.color.toLowerCase(), played_move: candidate.playedMove,
-              recommended_move: candidate.bestMove, settings: searchSettings, ...thresholds,
-            }, signal, target), candidate.bestMove);
-            assertActive();
-            if (!await database(this.puzzles.finish(claim.id, claim.attemptId, result))) {
-              throw new PuzzleError('puzzle_generation_running');
-            }
-            if (result.kind === 'accepted') {
-              progress.createdCount++;
-              progress.puzzleIds.push(claim.id);
-            } else {
-              progress.rejectedCount++;
-              progress.rejections.push({ ply: candidate.ply, reason: result.reason });
-            }
-          } catch (error) {
-            await database(this.puzzles.release(claim.id, claim.attemptId));
-            throw error;
-          }
-        } finally {
-          releaseSlot();
-        }
+        if (signal.aborted) throw new PuzzleError('analysis_cancelled');
+        const assessment = candidate.training === null ? null : readTraining(candidate.training, candidate.playedMove);
+        const firstAnswer = assessment?.lines.find((line) => assessment.accepted_moves.includes(line.move));
+        const exercise = await database(this.puzzles.materialize(candidate, firstAnswer));
+        if (exercise.created) progress.createdCount++;
+        else progress.existingCount++;
+        if (exercise.status === 'REVIEW') progress.reviewCount++;
+        progress.puzzleIds.push(exercise.id);
       }
       if (candidates.length > limit) progress.nextAfterPly = candidates[limit - 1]?.ply ?? null;
       return progress;
     } catch (error) {
-      const code = failureCode(error);
-      throw new PuzzleError(
-        code === 'analysis_cancelled' && deadline.aborted && !cancellation.aborted ? 'analyzer_timeout' : code,
-        progress,
-      );
+      throw new PuzzleError(failureCode(error), progress);
     }
   }
 
@@ -155,9 +88,28 @@ export class PuzzlesService {
     return puzzle;
   }
 
+  async review(id: string) {
+    const row = await database(this.puzzles.review(id));
+    if (!row) throw new PuzzleError('puzzle_not_found');
+    const { training, playedMove, bestMove, bestEvaluation, playedEvaluation, principalVariation } = row.mistake;
+    try {
+      const saved = training === null ? [] : readTraining(training, playedMove).lines;
+      return {
+        playedMove,
+        lines: saved.length ? saved : [
+          { move: bestMove, evaluation: readEvaluation(bestEvaluation), variation: principalVariation },
+          { move: playedMove, evaluation: readEvaluation(playedEvaluation), variation: [playedMove] },
+        ],
+      };
+    } catch (error) {
+      throw new PuzzleError(failureCode(error));
+    }
+  }
+
   async check(id: string, move: string, signal: AbortSignal) {
     const puzzle = await database(this.puzzles.solution(id));
-    if (!puzzle?.solution) throw new PuzzleError('puzzle_not_found');
+    if (!puzzle) throw new PuzzleError('puzzle_not_found');
+    if (puzzle.status === 'REVIEW') throw new PuzzleError('review_only');
     const releaseSlot = this.acquire();
     try {
       const legal = readLegality(await this.analyzer.puzzle({
@@ -165,7 +117,10 @@ export class PuzzlesService {
         fen: puzzle.initialFen, color: puzzle.color.toLowerCase(), move,
       }, signal));
       if (!legal) throw new PuzzleError('illegal_move');
-      return { correct: move === puzzle.solution };
+      const training = puzzle.mistake.training === null ? null : readTraining(puzzle.mistake.training, puzzle.playedMove);
+      const accepted = training ? training.accepted_moves.includes(move) : move === puzzle.solution;
+      const assessed = move === puzzle.playedMove || training?.lines.some((line) => line.move === move);
+      return { correct: accepted, outcome: accepted ? 'correct' : assessed ? 'incorrect' : 'unrated' };
     } catch (error) {
       throw new PuzzleError(failureCode(error));
     } finally {

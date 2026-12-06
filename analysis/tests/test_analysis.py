@@ -207,11 +207,11 @@ def test_missing_engine_and_invalid_search_reply(engine):
 
 
 def test_cli_reads_stdin_and_rejects_unsupported_json_version(capsys, monkeypatch):
-    monkeypatch.setattr("sys.stdin", StringIO('{"version":2,"pgn":"invalid"}'))
+    monkeypatch.setattr("sys.stdin", StringIO('{"version":3,"pgn":"invalid"}'))
     assert main(["--json-input"]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "version 1" in captured.err
+    assert "version 1 or 2" in captured.err
 
 
 def test_stalled_uci_process_is_terminated_and_reaped(monkeypatch, tmp_path):

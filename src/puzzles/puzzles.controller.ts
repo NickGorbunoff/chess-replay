@@ -9,7 +9,7 @@ const errors: Record<PuzzleError['code'], [number, string]> = {
   analysis_not_found: [404, 'Analysis not found'],
   analysis_not_completed: [409, 'Analysis has not completed'],
   puzzle_not_found: [404, 'Puzzle not found'],
-  puzzle_generation_running: [409, 'An equivalent puzzle is being validated'],
+  review_only: [409, 'This exercise is for review'],
   analysis_capacity_reached: [429, 'All local analysis slots are in use'],
   illegal_move: [422, 'The move is illegal in this position'],
   database_error: [503, 'Could not access or save puzzle data'],
@@ -74,11 +74,10 @@ export class PuzzlesController {
     if (!isRecord(body)) invalid('Generation settings must be an object');
     const limit = integer(body.limit, 'limit', 1, 10, 5);
     const afterPly = integer(body.afterPly, 'afterPly', 0, 2_147_483_647, 0);
-    const thresholds = {
-      min_improvement_cp: integer(body.minImprovementCp, 'minImprovementCp', 1, 1000, 150),
-      min_margin_cp: integer(body.minMarginCp, 'minMarginCp', 1, 1000, 75),
-    };
-    return cancellable(response, (signal) => this.puzzles.generate(analysisId, limit, afterPly, thresholds, signal));
+    if (body.minImprovementCp !== undefined || body.minMarginCp !== undefined) {
+      invalid('Exercise thresholds are set during analysis');
+    }
+    return cancellable(response, (signal) => this.puzzles.generate(analysisId, limit, afterPly, signal));
   }
 
   @Get('puzzles')
@@ -98,6 +97,11 @@ export class PuzzlesController {
   @Get('puzzles/:id')
   details(@Param('id') id: string) {
     return respond(this.puzzles.details(readId(id, 'id')));
+  }
+
+  @Get('puzzles/:id/review')
+  review(@Param('id') id: string) {
+    return respond(this.puzzles.review(readId(id, 'id')));
   }
 
   @Post('puzzles/:id/check')

@@ -1,22 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import type { TrainingLine } from '../analysis/analysis-contract.js';
 import { DatabaseService } from '../database/database.service.js';
 import type { PlayerColor, Prisma } from '../generated/prisma/client.js';
-import type { PuzzleValidation } from './puzzle-contract.js';
+
+const exerciseFingerprint = 'training-exercise-v1';
 
 interface SourceMistake {
   id: string;
   fen: string;
   color: PlayerColor;
   playedMove: string;
+  analysis: { engineVersion: string | null };
 }
 
-const outcome = {
-  id: true, status: true, rejectionReason: true, leaseUntil: true,
-} satisfies Prisma.PuzzleSelect;
+const exerciseIdentity = (mistakeId: string) => ({
+  mistakeId_fingerprint: { mistakeId, fingerprint: exerciseFingerprint },
+});
 
 const publicFields = {
   id: true,
+  status: true,
   initialFen: true,
   color: true,
   createdAt: true,
@@ -27,13 +31,16 @@ const publicFields = {
 } satisfies Prisma.PuzzleSelect;
 
 function publicPuzzle(row: Prisma.PuzzleGetPayload<{ select: typeof publicFields }>) {
-  const { mistake, ...metadata } = row;
+  const { mistake, status, ...metadata } = row;
   const { game } = mistake.analysis;
   return {
-    ...metadata, gameId: game.id, ply: mistake.ply, moveNumber: mistake.moveNumber,
+    ...metadata, mode: status === 'REVIEW' ? 'review' : 'solve', gameId: game.id, ply: mistake.ply,
+    moveNumber: mistake.moveNumber,
     playerUsername: row.color === 'WHITE' ? game.whiteUsername : game.blackUsername,
   };
 }
+
+const viewable = { status: { in: ['READY', 'REVIEW'] } } satisfies Prisma.PuzzleWhereInput;
 
 @Injectable()
 export class PuzzlesRepository {
@@ -46,59 +53,37 @@ export class PuzzlesRepository {
   candidates(analysisId: string, afterPly: number, limit: number) {
     return this.database.client.mistake.findMany({
       where: { analysisId, ply: { gt: afterPly } },
-      select: { id: true, fen: true, color: true, playedMove: true, bestMove: true, ply: true },
+      select: {
+        id: true, fen: true, color: true, playedMove: true, ply: true, training: true,
+        analysis: { select: { engineVersion: true } },
+      },
       orderBy: { ply: 'asc' },
       take: limit + 1,
     });
   }
 
-  findOutcome(mistakeId: string, fingerprint: string) {
-    return this.database.client.puzzle.findUnique({
-      where: { mistakeId_fingerprint: { mistakeId, fingerprint } },
-      select: outcome,
-    });
-  }
-
-  async claim(mistake: SourceMistake, fingerprint: string, settings: Prisma.InputJsonObject, leaseMs: number) {
-    const now = new Date();
-    const identity = { mistakeId: mistake.id, fingerprint };
-    const attempt = { attemptId: randomUUID(), leaseUntil: new Date(+now + leaseMs) };
+  async materialize(mistake: SourceMistake, answer?: TrainingLine) {
     const [inserted] = await this.database.client.puzzle.createManyAndReturn({
       data: {
-        ...identity, ...attempt, settings, status: 'VALIDATING',
-        initialFen: mistake.fen, color: mistake.color, playedMove: mistake.playedMove,
+        mistakeId: mistake.id, fingerprint: exerciseFingerprint, attemptId: randomUUID(),
+        leaseUntil: new Date(), settings: { version: 1 }, initialFen: mistake.fen,
+        color: mistake.color, playedMove: mistake.playedMove, engineVersion: mistake.analysis.engineVersion,
+        status: answer ? 'READY' : 'REVIEW', solution: answer?.move, principalVariation: answer?.variation,
       },
       skipDuplicates: true,
-      select: { id: true },
+      select: { id: true, status: true },
     });
-    if (inserted) return { id: inserted.id, attemptId: attempt.attemptId };
-
-    const [reclaimed] = await this.database.client.puzzle.updateManyAndReturn({
-      where: { ...identity, status: 'VALIDATING', leaseUntil: { lte: now } },
-      data: attempt,
-      select: { id: true },
+    if (inserted) return { ...inserted, created: true };
+    const existing = await this.database.client.puzzle.findUniqueOrThrow({
+      where: exerciseIdentity(mistake.id), select: { id: true, status: true },
     });
-    return reclaimed && { id: reclaimed.id, attemptId: attempt.attemptId };
-  }
-
-  async finish(id: string, attemptId: string, result: PuzzleValidation): Promise<boolean> {
-    const data: Prisma.PuzzleUpdateManyMutationInput = result.kind === 'accepted'
-      ? { status: 'READY', solution: result.solution, principalVariation: result.variation, engineVersion: result.engineVersion }
-      : { status: 'REJECTED', rejectionReason: result.reason };
-    const { count } = await this.database.client.puzzle.updateMany({
-      where: { id, attemptId, status: 'VALIDATING' }, data,
-    });
-    return count === 1;
-  }
-
-  async release(id: string, attemptId: string) {
-    await this.database.client.puzzle.deleteMany({ where: { id, attemptId, status: 'VALIDATING' } });
+    return { ...existing, created: false };
   }
 
   async list(limit: number, after?: string, gameId?: string, username?: string) {
     const rows = await this.database.client.puzzle.findMany({
       where: {
-        status: 'READY',
+        ...viewable, fingerprint: exerciseFingerprint,
         id: after ? { gt: after } : undefined,
         mistake: gameId ? { analysis: { gameId } } : undefined,
         OR: username ? [
@@ -114,14 +99,26 @@ export class PuzzlesRepository {
 
   async details(id: string) {
     const row = await this.database.client.puzzle.findUnique({
-      where: { id, status: 'READY' }, select: publicFields,
+      where: { id, ...viewable }, select: publicFields,
     });
     return row && publicPuzzle(row);
   }
 
   solution(id: string) {
     return this.database.client.puzzle.findUnique({
-      where: { id, status: 'READY' }, select: { initialFen: true, color: true, solution: true },
+      where: { id, ...viewable }, select: {
+        status: true, initialFen: true, color: true, solution: true, playedMove: true,
+        mistake: { select: { training: true } },
+      },
+    });
+  }
+
+  review(id: string) {
+    return this.database.client.puzzle.findUnique({
+      where: { id, status: 'REVIEW' }, select: { mistake: { select: {
+        training: true, playedMove: true, bestMove: true, bestEvaluation: true,
+        playedEvaluation: true, principalVariation: true,
+      } } },
     });
   }
 }

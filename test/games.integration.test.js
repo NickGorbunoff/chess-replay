@@ -552,7 +552,7 @@ test('persists analysis and candidates, returns history and details, and reuses 
   assert.equal(history[0].scope, 'BLACK');
   assert.equal(history[0].status, 'COMPLETED');
   assert.equal(history[0].engineVersion, 'Stockfish fixture');
-  assert.equal(history[0].contractVersion, 1);
+  assert.equal(history[0].contractVersion, 2);
   assert.deepEqual(history[0].settings, settings);
   for (const field of ['startedAt', 'completedAt', 'createdAt']) {
     assert.ok(Number.isFinite(Date.parse(history[0][field])));
@@ -756,8 +756,8 @@ test('real Python and Stockfish analysis through REST', { skip: process.env.RUN_
   assert.equal(page.createdCount, 1, JSON.stringify(page));
   const [puzzle] = page.puzzleIds;
   const path = `/puzzles/${puzzle}/check`;
-  assert.deepEqual(await puzzlePost(path, { move: 'h5f7' }), { correct: true });
-  assert.deepEqual(await puzzlePost(path, { move: 'h5h3' }), { correct: false });
+  assert.deepEqual(await puzzlePost(path, { move: 'h5f7' }), { correct: true, outcome: 'correct' });
+  assert.deepEqual(await puzzlePost(path, { move: 'h5h3' }), { correct: false, outcome: 'incorrect' });
 });
 
 for (const initiallyHasUuid of [false, true]) {
@@ -957,56 +957,61 @@ function generatePuzzles(analysisId, body, status) {
   return puzzlePost(`/analyses/${analysisId}/puzzles/generate`, body, status);
 }
 
-function acceptedPuzzle({ recommended_move }) {
-  return { version: 1, status: 'accepted', solution: recommended_move, principal_variation: [recommended_move], engine_version: 'Stockfish fixture' };
-}
-
 const whitePuzzleCandidate = {
   ...candidate(7), moveNumber: 4, color: 'white',
   fen: 'r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4',
   playedMove: 'h5h3', bestMove: 'h5f7', principalVariation: ['h5f7'],
 };
 
-async function puzzleAnalysis(t, key, mistakes = [candidate()]) {
+function assessment(mistake, accepted = [mistake.bestMove]) {
+  const lines = [
+    { move: mistake.bestMove, evaluation: mistake.bestEvaluation, variation: mistake.principalVariation },
+    { move: mistake.playedMove, evaluation: mistake.playedEvaluation, variation: [mistake.playedMove] },
+  ];
+  return { ...mistake, training: { lines, accepted_moves: accepted } };
+}
+
+async function puzzleAnalysis(t, key, mistakes = [assessment(candidate())]) {
   const stored = await repository.insertIfAbsent(game(key));
   mockAnalyzer(t, async () => ({ engineVersion: 'Stockfish fixture', positions: 4, mistakes }));
   const analysis = await analyze(stored.id, {});
   return { stored, analysis };
 }
 
-test('generates, persists and reuses accepted and rejected outcomes by settings', async (t) => {
-  const { analysis } = await puzzleAnalysis(t, 'puzzle-outcomes', [candidate(), whitePuzzleCandidate]);
-  const validation = t.mock.method(analyzer, 'puzzle', async (input) => input.color === 'black'
-    ? acceptedPuzzle(input)
-    : { version: 1, status: 'rejected', reason: 'ambiguous_solution' });
+test('creates exactly one exercise per candidate using saved results, including review', async (t) => {
+  const { analysis } = await puzzleAnalysis(t, 'exercise-outcomes', [assessment(candidate()), assessment(whitePuzzleCandidate, [])]);
+  const validation = t.mock.method(analyzer, 'puzzle', async () => { throw new Error('Generation must not invoke Python'); });
 
   const first = await generatePuzzles(analysis.id, { limit: 1 });
   assert.equal(first.createdCount, 1);
-  assert.equal(first.existingCount, 0);
+  assert.equal(first.reviewCount, 0);
   assert.equal(first.nextAfterPly, 6);
-  assert.equal(first.puzzleIds.length, 1);
   const second = await generatePuzzles(analysis.id, { afterPly: first.nextAfterPly });
-  assert.deepEqual(second, {
-    createdCount: 0, existingCount: 0, rejectedCount: 1, puzzleIds: [],
-    rejections: [{ ply: 7, reason: 'ambiguous_solution' }], nextAfterPly: null,
-  });
+  assert.equal(second.createdCount, 1);
+  assert.equal(second.reviewCount, 1);
+  assert.equal(second.nextAfterPly, null);
   const repeated = await generatePuzzles(analysis.id);
-  assert.deepEqual(repeated, { ...second, existingCount: 1, puzzleIds: first.puzzleIds });
-  assert.equal(validation.mock.callCount(), 2);
+  assert.deepEqual(repeated, {
+    createdCount: 0, existingCount: 2, reviewCount: 1, rejectedCount: 0, rejections: [],
+    puzzleIds: [...first.puzzleIds, ...second.puzzleIds], nextAfterPly: null,
+  });
+  assert.equal(validation.mock.callCount(), 0);
 
-  const [id] = first.puzzleIds;
-  const row = await client.puzzle.findUniqueOrThrow({ where: { id }, include: { mistake: true } });
-  assert.equal(row.mistake.analysisId, analysis.id);
-  assert.equal(row.playedMove, candidate().playedMove);
-  assert.equal(row.solution, candidate().bestMove);
-  assert.deepEqual(row.principalVariation, [row.solution]);
-  assert.equal(row.settings.min_margin_cp, 75);
-  const rejected = await client.puzzle.findFirstOrThrow({ where: { status: 'REJECTED', mistake: { analysisId: analysis.id } } });
-  assert.equal(rejected.solution, null);
-  assert.equal((await request(`/puzzles/${rejected.id}`, { status: 404 })).code, 'puzzle_not_found');
-  const changed = await generatePuzzles(analysis.id, { limit: 1, minMarginCp: 100 });
-  assert.equal(changed.createdCount, 1);
-  assert.notEqual(changed.puzzleIds[0], id);
+  const [id] = second.puzzleIds;
+  assert.equal((await request(`/puzzles/${id}`)).mode, 'review');
+  const review = await request(`/puzzles/${id}/review`);
+  assert.equal(review.playedMove, whitePuzzleCandidate.playedMove);
+  assert.equal(review.lines[0].move, whitePuzzleCandidate.bestMove);
+  assert.equal((await puzzlePost(`/puzzles/${id}/check`, { move: 'h5f7' }, 409)).code, 'review_only');
+  await request(`/puzzles/${first.puzzleIds[0]}/review`, { status: 404 });
+});
+
+test('legacy analyses materialize a review without guessing acceptable alternatives', async (t) => {
+  const { analysis } = await puzzleAnalysis(t, 'exercise-legacy', [whitePuzzleCandidate]);
+  const { puzzleIds: [id], reviewCount } = await generatePuzzles(analysis.id);
+  assert.equal(reviewCount, 1);
+  const review = await request(`/puzzles/${id}/review`);
+  assert.deepEqual(review.lines.map((line) => line.move), ['h5f7', 'h5h3']);
 });
 
 test('rejects invalid puzzle inputs and rejects generation for missing or incomplete analyses', async (t) => {
@@ -1021,76 +1026,37 @@ test('rejects invalid puzzle inputs and rejects generation for missing or incomp
   assert.equal((await generatePuzzles(failed.analysisId, {}, 409)).code, 'analysis_not_completed');
 });
 
-test('concurrent generation validates a candidate once and returns the winner on retry', async (t) => {
-  const { analysis } = await puzzleAnalysis(t, 'puzzle-concurrent');
-  const started = Promise.withResolvers();
-  const unblock = Promise.withResolvers();
-  const validation = t.mock.method(analyzer, 'puzzle', async (input) => {
-    started.resolve();
-    await unblock.promise;
-    return acceptedPuzzle(input);
-  });
-  const pending = generatePuzzles(analysis.id);
-  try {
-    await Promise.race([started.promise, pending]);
-    assert.equal((await generatePuzzles(analysis.id, {}, 409)).code, 'puzzle_generation_running');
-  } finally {
-    unblock.resolve();
-    await pending;
-  }
-  const first = await pending;
-  const repeated = await generatePuzzles(analysis.id);
-  assert.deepEqual(repeated, { ...first, createdCount: 0, existingCount: 1 });
-  assert.equal(validation.mock.callCount(), 1);
+test('concurrent generation returns one exercise and cascades with the source game', async (t) => {
+  const { stored, analysis } = await puzzleAnalysis(t, 'exercise-concurrent');
+  const [a, b] = await Promise.all([generatePuzzles(analysis.id), generatePuzzles(analysis.id)]);
+  assert.deepEqual(a.puzzleIds, b.puzzleIds);
+  assert.equal(a.createdCount + b.createdCount, 1);
+  assert.equal(a.existingCount + b.existingCount, 1);
   assert.equal(await client.puzzle.count({ where: { mistake: { analysisId: analysis.id } } }), 1);
+  await client.game.delete({ where: { id: stored.id } });
+  assert.equal(await client.puzzle.findUnique({ where: { id: a.puzzleIds[0] } }), null);
 });
 
-test('preserves completed work on malformed Python output and retries unfinished work after timeout', async (t) => {
-  const { analysis } = await puzzleAnalysis(t, 'puzzle-partial', [candidate(), whitePuzzleCandidate]);
-  let mode = 'malformed';
-  t.mock.method(analyzer, 'puzzle', async (input) => {
-    if (input.color === 'black' || mode === 'ok') return acceptedPuzzle(input);
-    if (mode === 'timeout') throw new AnalyzerError('analyzer_timeout');
-    return { ...acceptedPuzzle(input), solution: 'a1a8' };
+test('preserves partial generation progress on a database failure and retries safely', async (t) => {
+  const { analysis } = await puzzleAnalysis(t, 'exercise-partial', [assessment(candidate()), assessment(whitePuzzleCandidate)]);
+  const repo = app.get(PuzzlesRepository);
+  const materialize = repo.materialize.bind(repo);
+  const failed = t.mock.method(repo, 'materialize', async (mistake, answer) => {
+    if (mistake.color === 'WHITE') throw new Error('private connection string');
+    return materialize(mistake, answer);
   });
-  const partial = await generatePuzzles(analysis.id, {}, 502);
-  assert.equal(partial.code, 'invalid_analyzer_output');
-  assert.equal(partial.progress.createdCount, 1);
-  assert.equal(partial.progress.puzzleIds.length, 1);
-  const where = { mistake: { analysisId: analysis.id } };
-  assert.equal(await client.puzzle.count({ where }), 1);
-
-  mode = 'timeout';
-  const timedOut = await generatePuzzles(analysis.id, {}, 504);
-  assert.equal(timedOut.code, 'analyzer_timeout');
-  assert.deepEqual(timedOut.progress.puzzleIds, partial.progress.puzzleIds);
-  assert.equal(timedOut.progress.existingCount, 1);
-  assert.equal(await client.puzzle.count({ where }), 1);
-
-  mode = 'ok';
+  const response = await generatePuzzles(analysis.id, {}, 503);
+  assert.equal(response.code, 'database_error');
+  assert.equal(response.progress.createdCount, 1);
+  assert.doesNotMatch(JSON.stringify(response), /private connection string|stack/);
+  failed.mock.restore();
   const retried = await generatePuzzles(analysis.id);
   assert.equal(retried.createdCount, 1);
   assert.equal(retried.existingCount, 1);
-  assert.equal(await client.puzzle.count({ where }), 2);
 });
 
-test('puzzle database failures return sanitized errors and generation can be retried', async (t) => {
-  const { analysis } = await puzzleAnalysis(t, 'puzzle-database-error');
-  t.mock.method(analyzer, 'puzzle', async (input) => acceptedPuzzle(input));
-  const repo = app.get(PuzzlesRepository);
-  const failed = t.mock.method(repo, 'finish', async () => { throw new Error('private connection string'); });
-  const response = await generatePuzzles(analysis.id, {}, 503);
-  assert.equal(response.code, 'database_error');
-  assert.equal(response.progress.createdCount, 0);
-  assert.doesNotMatch(JSON.stringify(response), /private connection string|stack/);
-  assert.equal(await client.puzzle.count({ where: { mistake: { analysisId: analysis.id } } }), 0);
-  failed.mock.restore();
-  assert.equal((await generatePuzzles(analysis.id)).createdCount, 1);
-});
-
-test('lists and filters ready puzzles by game and the player to move without leaking solutions', async (t) => {
-  const { stored, analysis } = await puzzleAnalysis(t, 'puzzle-list', [candidate(), whitePuzzleCandidate]);
-  t.mock.method(analyzer, 'puzzle', async (input) => acceptedPuzzle(input));
+test('lists and filters exercise modes by game and the player to move without leaking solutions', async (t) => {
+  const { stored, analysis } = await puzzleAnalysis(t, 'exercise-list', [assessment(candidate()), assessment(whitePuzzleCandidate, [])]);
   const generated = await generatePuzzles(analysis.id);
   const base = `/puzzles?gameId=${stored.id}`;
   const first = await request(base + '&limit=1');
@@ -1098,14 +1064,15 @@ test('lists and filters ready puzzles by game and the player to move without lea
   assert.equal(first.puzzles[0].id, first.nextCursor);
   assert.equal(last.nextCursor, null);
   assert.deepEqual([first.puzzles[0].id, last.puzzles[0].id], [...generated.puzzleIds].sort());
-  for (const [username, expectedColor] of [['MAPLE_KNIGHT', 'WHITE'], ['RiVeR_BiShOp', 'BLACK']]) {
+  for (const [username, expectedColor, mode] of [['MAPLE_KNIGHT', 'WHITE', 'review'], ['RiVeR_BiShOp', 'BLACK', 'solve']]) {
     const { puzzles: [puzzle, ...others] } = await request(base + '&username=' + username);
     assert.deepEqual(others, []);
     assert.equal(puzzle.color, expectedColor);
+    assert.equal(puzzle.mode, mode);
     assert.equal(puzzle.playerUsername, username.toLowerCase());
     assert.equal(puzzle.gameId, stored.id);
     assert.deepEqual(Object.keys(puzzle).sort(), [
-      'color', 'createdAt', 'gameId', 'id', 'initialFen', 'moveNumber', 'playerUsername', 'ply',
+      'color', 'createdAt', 'gameId', 'id', 'initialFen', 'mode', 'moveNumber', 'playerUsername', 'ply',
     ]);
     assert.deepEqual(await request(`/puzzles/${puzzle.id}`), puzzle);
   }
@@ -1114,46 +1081,55 @@ test('lists and filters ready puzzles by game and the player to move without lea
   assert.equal((await request(`/puzzles/${randomUUID()}`, { status: 404 })).code, 'puzzle_not_found');
 });
 
-test('checks correct and wrong legal moves without using Stockfish or leaking the answer', async (t) => {
-  const { analysis } = await puzzleAnalysis(t, 'puzzle-check', [whitePuzzleCandidate]);
-  const validation = t.mock.method(analyzer, 'puzzle', async (input, _signal, target) => {
-    if (input.operation === 'validate_puzzle') return acceptedPuzzle(input);
+test('accepts multiple saved answers and distinguishes played, unassessed and illegal moves', async (t) => {
+  const mistake = assessment(whitePuzzleCandidate, ['h5f7', 'h5g6']);
+  mistake.training.lines.push({
+    move: 'h5g6', evaluation: { kind: 'cp', value: 330, winning: null }, variation: ['h5g6'],
+  });
+  const { analysis } = await puzzleAnalysis(t, 'exercise-check', [mistake]);
+  const verify = t.mock.method(analyzer, 'puzzle', async (input, _signal, target) => {
     assert.equal(target, undefined);
-    assert.deepEqual(Object.keys(input).sort(), ['color', 'fen', 'move', 'operation', 'version']);
+    assert.equal(input.operation, 'check_move');
     return { version: 1, legal: input.move !== 'h5h1' };
   });
   const { puzzleIds: [id] } = await generatePuzzles(analysis.id);
   const path = `/puzzles/${id}/check`;
-  assert.deepEqual(await puzzlePost(path, { move: 'h5f7' }), { correct: true });
-  assert.deepEqual(await puzzlePost(path, { move: 'h5h3' }), { correct: false });
+  assert.deepEqual(await puzzlePost(path, { move: 'h5f7' }), { correct: true, outcome: 'correct' });
+  assert.deepEqual(await puzzlePost(path, { move: 'h5g6' }), { correct: true, outcome: 'correct' });
+  assert.deepEqual(await puzzlePost(path, { move: 'h5h3' }), { correct: false, outcome: 'incorrect' });
+  assert.deepEqual(await puzzlePost(path, { move: 'h5e2' }), { correct: false, outcome: 'unrated' });
   assert.equal((await puzzlePost(path, { move: 'h5h1' }, 422)).code, 'illegal_move');
   assert.equal((await puzzlePost(path, { move: 'Qxf7#' }, 400)).code, 'invalid_input');
   assert.equal((await puzzlePost(`/puzzles/${randomUUID()}/check`, { move: 'h5f7' }, 404)).code, 'puzzle_not_found');
-  assert.equal(validation.mock.callCount(), 4);
+  assert.equal(verify.mock.callCount(), 5);
 });
 
-test('PostgreSQL grants one puzzle claim, fences an expired attempt, and cascades with the source game', async (t) => {
-  const { stored, analysis } = await puzzleAnalysis(t, 'puzzle-database-claim');
-  const mistake = await client.mistake.findFirstOrThrow({ where: { analysisId: analysis.id } });
-  const repository = app.get(PuzzlesRepository);
-  const claims = await Promise.all([
-    repository.claim(mistake, 'puzzle-claim-fixture', {}, 60_000),
-    repository.claim(mistake, 'puzzle-claim-fixture', {}, 60_000),
-  ]);
-  assert.equal(claims.filter(Boolean).length, 1);
-  const previous = claims.find(Boolean);
-  await client.puzzle.update({ where: { id: previous.id }, data: { leaseUntil: new Date(0) } });
-
-  const replacement = await repository.claim(mistake, 'puzzle-claim-fixture', {}, 60_000);
-  assert.equal(replacement.id, previous.id);
-  assert.notEqual(replacement.attemptId, previous.attemptId);
-  const result = { kind: 'rejected', reason: 'ambiguous_solution' };
-  assert.equal(await repository.finish(previous.id, previous.attemptId, result), false);
-  await repository.release(previous.id, previous.attemptId);
-  assert.equal(await repository.finish(replacement.id, replacement.attemptId, result), true);
-  await assert.rejects(client.puzzle.update({
-    where: { id: replacement.id }, data: { status: 'READY' },
-  }), /Puzzle_outcome_check/);
-  await client.game.delete({ where: { id: stored.id } });
-  assert.equal(await client.puzzle.findUnique({ where: { id: replacement.id } }), null);
+test('upgrades a populated previous puzzle schema while preserving historical rows', async (t) => {
+  const prior = await previousSchema(t);
+  await applyIdentityMigration(prior);
+  await prior.query(readFileSync(new URL('20261205010000_add_puzzles/migration.sql', migrations), 'utf8'));
+  const gameId = await seedPreviousGame(prior, 'fixture', 'old-exercise', 'https://example.test/old-exercise');
+  const analysisId = randomUUID();
+  await prior.query(`INSERT INTO "Analysis" ("id", "gameId", "scope", "fingerprint", "status",
+      "contractVersion", "settings", "startedAt", "attemptId", "leaseUntil")
+    VALUES ($1, $2, 'BLACK', 'old-analysis', 'COMPLETED', 1, '{}', NOW(), $3, NOW())`,
+  [analysisId, gameId, randomUUID()]);
+  const mistakeId = randomUUID();
+  const puzzleId = randomUUID();
+  const fixture = candidate();
+  await prior.query(`INSERT INTO "Mistake" ("id", "analysisId", "ply", "moveNumber", "color", "fen",
+      "playedMove", "bestMove", "bestEvaluation", "playedEvaluation", "principalVariation")
+    VALUES ($1, $2, $3, $4, 'BLACK', $5, $6, $7, $8, $9, $10)`,
+  [mistakeId, analysisId, fixture.ply, fixture.moveNumber, fixture.fen, fixture.playedMove, fixture.bestMove,
+    fixture.bestEvaluation, fixture.playedEvaluation, fixture.principalVariation]);
+  await prior.query(`INSERT INTO "Puzzle" ("id", "mistakeId", "fingerprint", "status", "initialFen",
+      "color", "playedMove", "solution", "settings", "engineVersion", "attemptId", "leaseUntil")
+    VALUES ($1, $2, 'old', 'READY', $3, 'BLACK', $4, $5, '{}', 'Stockfish fixture', $6, NOW())`,
+  [puzzleId, mistakeId, fixture.fen, fixture.playedMove, fixture.bestMove, randomUUID()]);
+  const before = (await prior.query('SELECT * FROM "Puzzle"')).rows;
+  await prior.query(readFileSync(new URL('20261206000000_add_training_assessments/migration.sql', migrations), 'utf8'));
+  assert.deepEqual((await prior.query('SELECT * FROM "Puzzle"')).rows, before);
+  assert.equal((await prior.query('SELECT "training" FROM "Mistake"')).rows[0].training, null);
+  await assert.rejects(prior.query('UPDATE "Puzzle" SET "status" = \'REVIEW\''), /Puzzle_outcome_check/);
+  await prior.query('UPDATE "Puzzle" SET "status" = \'REVIEW\', "solution" = NULL');
 });

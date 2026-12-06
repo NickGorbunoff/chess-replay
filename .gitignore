@@ -40,3 +40,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Frontend browser test output
+playwright-report/
+test-results/
