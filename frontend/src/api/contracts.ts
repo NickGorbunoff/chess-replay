@@ -103,3 +103,59 @@ export const apiError = z.object({
 export type Game = z.infer<typeof game>;
 export type AnalysisSummary = z.infer<typeof analysisSummary>;
 export type Puzzle = z.infer<typeof puzzle>;
+
+const outcome = z.enum(['CORRECT', 'INCORRECT', 'UNRATED']);
+const stage = z.number().int().min(0).max(4);
+export const learner = z.object({ id, username: z.string() });
+export const trainingPuzzle = puzzle
+  .extend({
+    availability: z.enum(['new', 'due']),
+    cycleId: z.uuid().nullable(),
+    stage,
+    nextReviewAt: date.nullable(),
+  })
+  .omit({ mode: true, playerUsername: true, createdAt: true, ply: true });
+export const trainingQueue = z.object({ puzzles: z.array(trainingPuzzle), nextCursor: cursor });
+export const trainingProgress = z.object({
+  totalPuzzles: count,
+  availablePuzzles: count,
+  newPuzzles: count,
+  duePuzzles: count,
+  scheduledPuzzles: count,
+  masteredPuzzles: count,
+  totalAttempts: count,
+  correctAttempts: count,
+  incorrectAttempts: count,
+  accuracy: z.number().min(0).max(1).nullable(),
+});
+export const trainingAttempt = z.object({
+  id,
+  correct: z.boolean(),
+  outcome,
+  attemptedAt: date,
+  stage,
+  cycleId: id,
+  nextReviewAt: date.nullable(),
+  status: z.enum(['due', 'scheduled', 'mastered']),
+});
+export const trainingHistory = z.object({
+  attempts: z.array(
+    z.object({
+      id,
+      puzzleId: id,
+      move: uci,
+      outcome,
+      attemptedAt: date,
+      stageAfter: stage,
+      nextReviewAfter: date.nullable(),
+      color,
+      gameId: id,
+      ply: positive,
+      moveNumber: positive,
+    }),
+  ),
+  nextCursor: cursor,
+});
+
+export type TrainingPuzzle = z.infer<typeof trainingPuzzle>;
+export type TrainingProgress = z.infer<typeof trainingProgress>;

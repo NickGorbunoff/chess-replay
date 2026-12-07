@@ -122,6 +122,65 @@ model Puzzle {
   leaseUntil         DateTime     @db.Timestamptz(3)
   createdAt          DateTime     @default(now()) @db.Timestamptz(3)
 
+  attempts           PuzzleAttempt[]
+  reviews            PuzzleReview[]
+
   @@unique([mistakeId, fingerprint])
   @@index([status, id])
+}
+
+enum AttemptOutcome {
+  CORRECT
+  INCORRECT
+  UNRATED
+}
+
+model Learner {
+  id        String          @id @default(uuid()) @db.Uuid
+  browserId String          @db.Uuid
+  username  String
+  createdAt DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime        @updatedAt @db.Timestamptz(3)
+  attempts  PuzzleAttempt[]
+  reviews   PuzzleReview[]
+
+  @@unique([browserId, username])
+}
+
+model PuzzleAttempt {
+  id               String         @id @default(uuid()) @db.Uuid
+  learnerId        String         @db.Uuid
+  learner          Learner        @relation(fields: [learnerId], references: [id], onDelete: Cascade)
+  puzzleId         String         @db.Uuid
+  puzzle           Puzzle         @relation(fields: [puzzleId], references: [id], onDelete: Cascade)
+  idempotencyKey   String         @db.Uuid
+  requestCycleId   String?        @db.Uuid
+  move             String
+  outcome          AttemptOutcome
+  attemptedAt      DateTime       @db.Timestamptz(3)
+  stageAfter       Int
+  cycleAfter       String         @db.Uuid
+  nextReviewAfter  DateTime?      @db.Timestamptz(3)
+
+  @@unique([learnerId, idempotencyKey])
+  @@index([learnerId, attemptedAt, id])
+  @@index([puzzleId])
+}
+
+model PuzzleReview {
+  id             String    @id @default(uuid()) @db.Uuid
+  learnerId      String    @db.Uuid
+  learner        Learner   @relation(fields: [learnerId], references: [id], onDelete: Cascade)
+  puzzleId       String    @db.Uuid
+  puzzle         Puzzle    @relation(fields: [puzzleId], references: [id], onDelete: Cascade)
+  cycleId        String    @db.Uuid
+  stage          Int
+  nextReviewAt   DateTime? @db.Timestamptz(3)
+  lastReviewedAt DateTime? @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(3)
+
+  @@unique([learnerId, puzzleId])
+  @@index([learnerId, nextReviewAt, puzzleId])
+  @@index([puzzleId])
 }

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Link } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { api, describeError } from '../../api/client';
 import type { AnalysisSummary, Game } from '../../api/contracts';
 import { useAction, useLoad } from '../../api/hooks';
@@ -17,6 +17,9 @@ interface Generation {
 
 export function GameDetails({ id }: { id: string }) {
   const { result, reload } = useLoad(id, (signal) => api.game(id, signal));
+  const [params] = useSearchParams();
+  const value = params.get('beforePly');
+  const beforePly = value && /^[1-9]\d*$/.test(value) ? Number(value) : 0;
   return (
     <>
       <Link to="/games" className="back-link">
@@ -31,21 +34,24 @@ export function GameDetails({ id }: { id: string }) {
           </button>
         </Notice>
       )}
-      {result.status === 'ready' && <GameReview game={result.data} />}
+      {result.status === 'ready' && (
+        <GameReview key={`${id}:${beforePly}`} game={result.data} beforePly={beforePly} />
+      )}
     </>
   );
 }
 
-function GameReview({ game }: { game: Game & { pgn: string } }) {
+function GameReview({ game, beforePly }: { game: Game & { pgn: string }; beforePly: number }) {
   const { username } = usePlayer();
   const playerSide =
     username === game.whiteUsername ? 'white' : username === game.blackUsername ? 'black' : 'both';
   const [orientation, setOrientation] = useState<'white' | 'black'>(
     playerSide === 'black' ? 'black' : 'white',
   );
-  const [ply, setPly] = useState(0);
   const line = useMemo(() => replay(game.pgn), [game.pgn]);
   const positions = line?.moves.length ?? 0;
+  const initialPly = beforePly > 0 && beforePly <= positions ? beforePly - 1 : 0;
+  const [ply, setPly] = useState(initialPly);
   const fen = line?.moves[ply - 1]?.after ?? line?.start;
   const first = orientation === 'white' ? game.blackUsername : game.whiteUsername;
   const second = orientation === 'white' ? game.whiteUsername : game.blackUsername;

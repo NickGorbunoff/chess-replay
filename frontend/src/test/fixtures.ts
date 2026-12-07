@@ -60,3 +60,32 @@ export const blackPuzzle = {
   color: 'BLACK',
   ply: 8,
 };
+
+export const trainingLearner = { id: '39bfb2a3-4f82-42cc-9403-ee541c1d197d', username: 'hikaru' };
+export const trainingCycle = 'dbdef81a-c089-4634-ad3a-e7430f544aca';
+export const trainingStats = {
+  totalPuzzles: 2,
+  availablePuzzles: 2,
+  newPuzzles: 1,
+  duePuzzles: 1,
+  scheduledPuzzles: 0,
+  masteredPuzzles: 0,
+  totalAttempts: 0,
+  correctAttempts: 0,
+  incorrectAttempts: 0,
+  accuracy: null,
+};
+export const newTrainingPuzzle = {
+  ...puzzle,
+  availability: 'new',
+  cycleId: null,
+  stage: 0,
+  nextReviewAt: null,
+};
+export const dueTrainingPuzzle = {
+  ...blackPuzzle,
+  availability: 'due',
+  cycleId: trainingCycle,
+  stage: 0,
+  nextReviewAt: date,
+};

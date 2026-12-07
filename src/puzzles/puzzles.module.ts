@@ -9,5 +9,6 @@ import { PuzzlesService } from './puzzles.service.js';
   imports: [DatabaseModule, AnalysisModule],
   controllers: [PuzzlesController],
   providers: [PuzzlesRepository, PuzzlesService],
+  exports: [PuzzlesService],
 })
 export class PuzzlesModule {}

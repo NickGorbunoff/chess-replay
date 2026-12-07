@@ -8,6 +8,7 @@ import { useAction, useLoad } from '../../api/hooks';
 import { normalizeUsername, usePlayer } from '../../app/player';
 import { Notice } from '../../app/ui';
 import { Board } from '../../chess/board';
+import { TrainingProgressCard } from '../training/progress';
 
 type ImportResult = ReturnType<typeof imported.parse>;
 
@@ -203,6 +204,7 @@ export function Dashboard() {
           )}
         </section>
       </div>
+      {username && <TrainingProgressCard key={username} username={username} />}
     </>
   );
 }

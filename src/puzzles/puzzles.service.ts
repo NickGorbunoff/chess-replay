@@ -15,7 +15,7 @@ interface Progress {
   nextAfterPly: number | null;
 }
 
-type PuzzleErrorCode = Exclude<AnalyzerErrorCode, 'invalid_pgn'> | 'analysis_not_found' |
+export type PuzzleErrorCode = Exclude<AnalyzerErrorCode, 'invalid_pgn'> | 'analysis_not_found' |
   'analysis_not_completed' | 'puzzle_not_found' | 'review_only' |
   'analysis_capacity_reached' | 'database_error' | 'illegal_move';
 

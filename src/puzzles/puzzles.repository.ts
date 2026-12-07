@@ -4,7 +4,7 @@ import type { TrainingLine } from '../analysis/analysis-contract.js';
 import { DatabaseService } from '../database/database.service.js';
 import type { PlayerColor, Prisma } from '../generated/prisma/client.js';
 
-const exerciseFingerprint = 'training-exercise-v1';
+export const exerciseFingerprint = 'training-exercise-v1';
 
 interface SourceMistake {
   id: string;

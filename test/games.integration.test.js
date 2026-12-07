@@ -15,6 +15,7 @@ import { AppModule } from '../dist/app.module.js';
 import { DatabaseService } from '../dist/database/database.service.js';
 import { GamesRepository } from '../dist/games/games.repository.js';
 import { PuzzlesRepository } from '../dist/puzzles/puzzles.repository.js';
+import { TrainingClock } from '../dist/training/training-clock.js';
 
 const { TEST_DATABASE_URL } = process.env;
 if (!TEST_DATABASE_URL) {
@@ -1132,4 +1133,171 @@ test('upgrades a populated previous puzzle schema while preserving historical ro
   assert.equal((await prior.query('SELECT "training" FROM "Mistake"')).rows[0].training, null);
   await assert.rejects(prior.query('UPDATE "Puzzle" SET "status" = \'REVIEW\''), /Puzzle_outcome_check/);
   await prior.query('UPDATE "Puzzle" SET "status" = \'REVIEW\', "solution" = NULL');
+});
+
+async function learner(username = 'maple_knight', browserId = randomUUID()) {
+  return puzzlePost('/learners', { username, browserId });
+}
+
+function trainingGet(path, learnerId, options = {}) {
+  const { status, ...query } = options;
+  return request(`/training/${path}?${new URLSearchParams({ learnerId, ...query })}`, { status });
+}
+
+function trainingSubmit(learnerId, puzzleId, inputs = {}, status = 200) {
+  return puzzlePost('/training/attempts', {
+    learnerId, puzzleId, move: 'h5f7', cycleId: null, idempotencyKey: randomUUID(), ...inputs,
+  }, status);
+}
+
+function trainingTime(t) {
+  const clock = app.get(TrainingClock);
+  let current = new Date('2026-12-31T23:59:00Z');
+  t.mock.method(clock, 'now', () => current);
+  return (time) => { current = new Date(time); };
+}
+
+async function trainingPuzzleFixture(t, key) {
+  const { analysis } = await puzzleAnalysis(t, key, [
+    assessment(candidate()), assessment(whitePuzzleCandidate),
+    assessment({ ...whitePuzzleCandidate, ply: 9 }, []),
+  ]);
+  const { puzzleIds: [black, white, review] } = await generatePuzzles(analysis.id);
+  t.mock.method(analyzer, 'puzzle', async ({ move }) => ({ version: 1, legal: move !== 'h5h1' }));
+  return { white, black, review };
+}
+
+test('reuses normalized learner profiles, isolates identities, and filters sides and review-only puzzles', async (t) => {
+  const { white, black, review } = await trainingPuzzleFixture(t, 'training-identity');
+  const browserId = randomUUID();
+  const a = await learner(' MAPLE_KNIGHT ', browserId);
+  assert.deepEqual(await learner('maple_knight', browserId), a);
+  const b = await learner('river_bishop', browserId);
+  const otherBrowser = await learner();
+  assert.notEqual(a.id, b.id);
+  assert.notEqual(a.id, otherBrowser.id);
+  const whitePage = await trainingGet('queue', a.id, { limit: '50' });
+  assert.ok(whitePage.puzzles.some((p) => p.id === white && p.availability === 'new'));
+  assert.ok(whitePage.puzzles.every((p) => p.id !== black && p.id !== review));
+  assert.ok((await trainingGet('queue', b.id, { limit: '50' })).puzzles.some((p) => p.id === black));
+  const publicPuzzle = whitePage.puzzles.find((p) => p.id === white);
+  for (const field of ['solution', 'playedMove', 'principalVariation', 'training']) assert.equal(field in publicPuzzle, false);
+  assert.equal((await trainingSubmit(a.id, black, {}, 404)).code, 'puzzle_not_found');
+  assert.equal((await trainingSubmit(a.id, review, {}, 404)).code, 'puzzle_not_found');
+  assert.equal((await trainingSubmit(a.id, randomUUID(), {}, 404)).code, 'puzzle_not_found');
+  assert.equal((await trainingSubmit(randomUUID(), white, {}, 404)).code, 'learner_not_found');
+  assert.equal((await trainingGet('queue', randomUUID(), { status: 404 })).code, 'learner_not_found');
+  await trainingSubmit(a.id, white);
+  assert.equal((await trainingGet('progress', a.id)).totalAttempts, 1);
+  assert.equal((await trainingGet('progress', otherBrowser.id)).totalAttempts, 0);
+});
+
+test('persists attempts and advances deterministically through due, scheduled and mastered', async (t) => {
+  const setTime = trainingTime(t);
+  const { white } = await trainingPuzzleFixture(t, 'training-lifecycle');
+  const { white: nextPuzzle } = await trainingPuzzleFixture(t, 'training-lifecycle-next');
+  const profile = await learner();
+  assert.equal((await trainingSubmit(profile.id, white, { move: 'invalid' }, 400)).code, 'invalid_input');
+  assert.equal((await trainingSubmit(profile.id, white, { move: 'h5h1' }, 422)).code, 'illegal_move');
+  assert.equal((await trainingGet('history', profile.id)).attempts.length, 0);
+
+  const firstKey = randomUUID();
+  const wrong = await trainingSubmit(profile.id, white, { move: 'h5h3', idempotencyKey: firstKey });
+  assert.equal(wrong.outcome, 'INCORRECT');
+  assert.equal(wrong.stage, 0);
+  assert.equal(wrong.status, 'due');
+  assert.equal(wrong.nextReviewAt, '2026-12-31T23:59:00.000Z');
+  assert.deepEqual(await trainingSubmit(profile.id, white, { move: 'h5h3', idempotencyKey: firstKey }), wrong);
+  assert.equal((await trainingSubmit(profile.id, white, { idempotencyKey: firstKey }, 409)).code, 'idempotency_conflict');
+  const earlyPage = await trainingGet('queue', profile.id, { limit: '1' });
+  assert.equal(earlyPage.puzzles[0].id, white);
+  assert.equal(earlyPage.puzzles[0].availability, 'due');
+  const laterPage = await trainingGet('queue', profile.id, { limit: '1', cursor: earlyPage.nextCursor });
+  assert.ok(laterPage.puzzles.some((p) => p.id !== white));
+  assert.equal(laterPage.puzzles[0].availability, 'new');
+  assert.equal((await trainingGet('progress', profile.id)).totalAttempts, 1);
+
+  const first = await trainingSubmit(profile.id, white, { cycleId: wrong.cycleId });
+  assert.equal(first.nextReviewAt, '2027-01-01T23:59:00.000Z');
+  assert.equal((await trainingSubmit(profile.id, white, { cycleId: first.cycleId }, 409)).code, 'review_not_due');
+  const practice = await puzzlePost(`/puzzles/${white}/check`, { move: 'h5f7' });
+  assert.equal(practice.correct, true);
+  assert.equal((await trainingGet('progress', profile.id)).totalAttempts, 2);
+  assert.ok((await trainingGet('queue', profile.id, { limit: '50' })).puzzles.every((p) => p.id !== white));
+  setTime(first.nextReviewAt);
+  const second = await trainingSubmit(profile.id, white, { cycleId: first.cycleId });
+  assert.equal(second.nextReviewAt, '2027-01-04T23:59:00.000Z');
+  setTime(second.nextReviewAt);
+  const third = await trainingSubmit(profile.id, white, { cycleId: second.cycleId });
+  assert.equal(third.nextReviewAt, '2027-01-11T23:59:00.000Z');
+  setTime(third.nextReviewAt);
+  const fourth = await trainingSubmit(profile.id, white, { cycleId: third.cycleId });
+  assert.equal(fourth.stage, 4);
+  assert.equal(fourth.status, 'mastered');
+  assert.equal(fourth.nextReviewAt, null);
+  assert.equal((await trainingSubmit(profile.id, white, { cycleId: fourth.cycleId }, 409)).code, 'review_not_due');
+  assert.ok((await trainingGet('queue', profile.id, { limit: '50' })).puzzles.every((p) => p.id !== white));
+  const stats = await trainingGet('progress', profile.id);
+  assert.equal(stats.masteredPuzzles, 1);
+  assert.equal(stats.totalAttempts, 5);
+  assert.equal(stats.incorrectAttempts, 1);
+  assert.equal(stats.correctAttempts, 4);
+  assert.equal(stats.accuracy, 0.8);
+  assert.ok((await trainingGet('queue', profile.id, { limit: '50' })).puzzles.some((p) => p.id === nextPuzzle));
+  const history = await trainingGet('history', profile.id, { limit: '1' });
+  assert.equal(history.attempts[0].id, fourth.id);
+  assert.equal(history.attempts[0].move, 'h5f7');
+  assert.equal(history.attempts[0].ply, whitePuzzleCandidate.ply);
+  assert.equal((await trainingGet('history', profile.id, { limit: '1', cursor: history.nextCursor })).attempts[0].id, third.id);
+  assert.deepEqual(await trainingSubmit(profile.id, white, { move: 'h5h3', idempotencyKey: firstKey }), wrong);
+});
+
+test('concurrent correct attempts advance only once and a retry returns the saved response', async (t) => {
+  trainingTime(t);
+  const { white } = await trainingPuzzleFixture(t, 'training-concurrent');
+  const profile = await learner();
+  const idempotencyKey = randomUUID();
+  const attempts = await Promise.all(['a', 'b', 'c'].map((entry) => httpFetch(apiUrl + '/training/attempts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ learnerId: profile.id, puzzleId: white, cycleId: null,
+      move: 'h5f7', idempotencyKey: entry === 'c' ? randomUUID() : idempotencyKey }),
+  })));
+  const replies = await Promise.all(attempts.map(async (response) => ({ status: response.status, data: await response.json() })));
+  // Either key may win the row lock, but no second cycle can be completed.
+  const successes = replies.filter((reply) => reply.status === 200);
+  assert.ok(successes.length >= 1);
+  for (const result of successes) assert.deepEqual(result.data, successes[0].data);
+  for (const result of replies.filter((reply) => reply.status !== 200)) {
+    assert.equal(result.status, 409);
+    assert.equal(result.data.code, 'stale_cycle');
+  }
+  assert.equal((await client.puzzleReview.findFirstOrThrow({ where: { learnerId: profile.id } })).stage, 1);
+  assert.equal(await client.puzzleAttempt.count({ where: { learnerId: profile.id } }), 1);
+});
+
+test('a failed review write rolls back its attempt; an unrated move does not count as a mistake', async (t) => {
+  trainingTime(t);
+  const { white } = await trainingPuzzleFixture(t, 'training-rollback');
+  const profile = await learner();
+  // Fault injection at the second write verifies rollback in PostgreSQL.
+  await client.$executeRawUnsafe(`
+    CREATE FUNCTION fail_training_review() RETURNS trigger LANGUAGE plpgsql AS
+    $$ BEGIN RAISE EXCEPTION 'fixture review write failure'; END; $$`);
+  try {
+    await client.$executeRawUnsafe('CREATE TRIGGER fail_training_review BEFORE INSERT ON "PuzzleReview" FOR EACH ROW EXECUTE FUNCTION fail_training_review()');
+    const failed = await trainingSubmit(profile.id, white, {}, 503);
+    assert.equal(failed.code, 'database_error');
+    assert.doesNotMatch(JSON.stringify(failed), /fixture review/);
+    assert.equal(await client.puzzleAttempt.count({ where: { learnerId: profile.id } }), 0);
+    assert.equal(await client.puzzleReview.count({ where: { learnerId: profile.id } }), 0);
+  } finally {
+    await client.$executeRawUnsafe('DROP FUNCTION fail_training_review() CASCADE');
+  }
+  const attempt = await trainingSubmit(profile.id, white, { move: 'h5g6' });
+  assert.equal(attempt.outcome, 'UNRATED');
+  assert.equal(attempt.stage, 0);
+  const progress = await trainingGet('progress', profile.id);
+  assert.equal(progress.totalAttempts, 1);
+  assert.equal(progress.incorrectAttempts, 0);
+  assert.equal(progress.accuracy, null);
 });
