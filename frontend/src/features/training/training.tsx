@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent } from 'react';
 import type { Move, Square } from 'chess.js';
-import { Link } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { ApiError, api, describeError } from '../../api/client';
 import type { Puzzle } from '../../api/contracts';
 import { useAction, useLoad } from '../../api/hooks';
@@ -9,20 +9,173 @@ import { Empty, Loading, Notice, SelectPlayer } from '../../app/ui';
 import { Board } from '../../chess/board';
 import { moveUci, readPosition, square } from '../../chess/position';
 import { ReviewExercise } from './review-exercise';
+import { newUuid, useLearner } from './learner';
 
 export function Training({ username }: { username: string }) {
+  const [params] = useSearchParams();
+  const practice = params.get('mode') === 'practice';
   return (
     <>
       <header className="page-heading">
         <h1>Training</h1>
-        <p className="muted">Find a stronger move in a position from your own games.</p>
+        {username && (
+          <nav className="board-controls" aria-label="Training modes">
+            <Link
+              className={`button ${practice ? 'secondary' : 'primary'}`}
+              aria-current={practice ? undefined : 'page'}
+              to="/training"
+            >
+              Scheduled training
+            </Link>
+            <Link
+              className={`button ${practice ? 'primary' : 'secondary'}`}
+              aria-current={practice ? 'page' : undefined}
+              to="/training?mode=practice"
+            >
+              Free practice
+            </Link>
+            <Link className="button secondary" to="/training/history">
+              Attempt history
+            </Link>
+          </nav>
+        )}
+        {username && (
+          <p className="muted">
+            {practice
+              ? 'Practice any exercise without changing your progress or review dates.'
+              : 'Solve new and due puzzles. Your attempts and review dates are saved.'}
+          </p>
+        )}
       </header>
-      {username ? <Session username={username} /> : <SelectPlayer />}
+      {!username ? (
+        <SelectPlayer />
+      ) : practice ? (
+        <PracticeSession username={username} />
+      ) : (
+        <LearnerSession username={username} />
+      )}
     </>
   );
 }
 
-function Session({ username }: { username: string }) {
+function LearnerSession({ username }: { username: string }) {
+  const learner = useLearner(username);
+  if (learner.result.status === 'loading') return <Loading>Connecting training profile…</Loading>;
+  if (learner.result.status === 'error') {
+    return (
+      <Notice tone="error">
+        {learner.result.message}{' '}
+        <button className="text-button" onClick={learner.reload}>
+          Retry
+        </button>
+      </Notice>
+    );
+  }
+  const { id, remembered } = learner.result.data;
+  return (
+    <>
+      {!remembered && (
+        <Notice>
+          This browser could not save your training identity. This session’s progress will be
+          unavailable after a reload.
+        </Notice>
+      )}
+      <ScheduledSession key={id} learnerId={id} username={username} />
+    </>
+  );
+}
+
+function ScheduledSession({ learnerId, username }: { learnerId: string; username: string }) {
+  const [cursor, setCursor] = useState<string>();
+  const [index, setIndex] = useState(0);
+  const [number, setNumber] = useState(1);
+  const [finished, setFinished] = useState(false);
+  const page = useLoad(`${learnerId}:${cursor ?? ''}`, (signal) =>
+    api.trainingQueue(learnerId, signal, cursor),
+  );
+  const progress = useLoad(learnerId, (signal) => api.trainingProgress(learnerId, signal));
+
+  function refresh() {
+    setIndex(0);
+    setCursor(undefined);
+    setNumber(1);
+    setFinished(false);
+    page.reload();
+    progress.reload();
+  }
+
+  let content;
+  if (page.result.status === 'loading') content = <Loading>Loading training queue…</Loading>;
+  else if (page.result.status === 'error') {
+    content = (
+      <Notice tone="error">
+        {page.result.message}{' '}
+        <button className="text-button" onClick={refresh}>
+          Retry
+        </button>
+      </Notice>
+    );
+  } else {
+    const { puzzles, nextCursor } = page.result.data;
+    const puzzle = puzzles[index];
+    if (finished || !puzzle) {
+      content = (
+        <Empty title={finished ? 'End of the training queue' : 'No puzzles due or new'}>
+          <p>
+            Skipped puzzles return when you refresh the queue. You can also use free practice at any
+            time.
+          </p>
+          <button className="button primary" onClick={refresh}>
+            Refresh queue
+          </button>
+        </Empty>
+      );
+    } else {
+      content = (
+        <PuzzlePlay
+          key={puzzle.id}
+          puzzle={{ ...puzzle, playerUsername: username }}
+          number={number}
+          scheduled={{
+            learnerId,
+            cycleId: puzzle.cycleId,
+            availability: puzzle.availability,
+            refresh,
+          }}
+          onCheck={progress.reload}
+          advance={() => {
+            if (index + 1 < puzzles.length) setIndex((value) => value + 1);
+            else if (nextCursor) {
+              setIndex(0);
+              setCursor(nextCursor);
+            } else setFinished(true);
+            setNumber((value) => value + 1);
+          }}
+        />
+      );
+    }
+  }
+  return (
+    <>
+      {progress.result.status === 'ready' && (
+        <p className="muted" role="status">
+          {progress.result.data.duePuzzles} due now · {progress.result.data.newPuzzles} new
+        </p>
+      )}
+      {progress.result.status === 'error' && (
+        <Notice tone="error">
+          {progress.result.message}{' '}
+          <button className="text-button" onClick={progress.reload}>
+            Retry progress
+          </button>
+        </Notice>
+      )}
+      {content}
+    </>
+  );
+}
+
+function PracticeSession({ username }: { username: string }) {
   const [cursor, setCursor] = useState<string>();
   const [index, setIndex] = useState(0);
   const [number, setNumber] = useState(1);
@@ -108,6 +261,16 @@ function Session({ username }: { username: string }) {
   );
 }
 
+type BoardPuzzle = Pick<Puzzle, 'id' | 'initialFen' | 'color' | 'moveNumber' | 'playerUsername'>;
+
+interface ScheduledPlay {
+  learnerId: string;
+  cycleId: string | null;
+  availability: 'new' | 'due';
+  refresh: () => void;
+}
+
+const reviewDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
 const promotionNames: Record<string, string> = { q: 'Queen', r: 'Rook', b: 'Bishop', n: 'Knight' };
 
 function PuzzlePlay({
@@ -116,10 +279,12 @@ function PuzzlePlay({
   totals,
   advance,
   onCheck,
+  scheduled,
 }: {
-  puzzle: Puzzle;
+  puzzle: BoardPuzzle;
   number: number;
-  totals: { solved: number; attempted: number };
+  totals?: { solved: number; attempted: number };
+  scheduled?: ScheduledPlay;
   advance: () => void;
   onCheck: (correct: boolean) => void;
 }) {
@@ -129,6 +294,10 @@ function PuzzlePlay({
   const [solvedFen, setSolvedFen] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; tone: 'error' | 'success' | 'info' }>();
   const [input, setInput] = useState('');
+  const [retry, setRetry] = useState(false);
+  const [stale, setStale] = useState(false);
+  const cycleId = useRef(scheduled?.cycleId ?? null);
+  const pending = useRef<{ move: Move; key: string } | null>(null);
   const action = useAction();
   const orientation = puzzle.color === 'WHITE' ? 'white' : 'black';
   if (!board || board.turn() !== (orientation === 'white' ? 'w' : 'b')) {
@@ -141,7 +310,8 @@ function PuzzlePlay({
     );
   }
   const position = board;
-  const locked = action.busy || Boolean(solvedFen);
+  const locked = action.busy || Boolean(solvedFen) || retry || stale;
+  const canClearMove = !locked && Boolean(selected || promotion.length || feedback || input);
   const squareStyles: Record<string, CSSProperties> = {};
   if (selected && !solvedFen) {
     squareStyles[selected] = { boxShadow: 'inset 0 0 0 4px #d4ae55', backgroundColor: '#c4b96c' };
@@ -154,41 +324,96 @@ function PuzzlePlay({
     }
   }
 
-  function submit(move: Move) {
-    if (locked) return;
+  function send(move: Move) {
     setPromotion([]);
     setSelected(undefined);
     setFeedback(undefined);
-    action.run(
-      (signal) => api.checkMove(puzzle.id, moveUci(move), signal),
-      ({ correct, outcome }) => {
-        onCheck(correct);
-        if (correct) setSolvedFen(move.after);
-        if (outcome === 'unrated') {
-          setFeedback({
-            text: 'This legal move was outside the saved analysis. Try another move.',
-            tone: 'info',
-          });
-          return;
-        }
-        setFeedback(
-          correct
-            ? { text: 'Correct! You found a strong move.', tone: 'success' }
-            : {
-                text: 'That move is legal, but it does not solve this puzzle. Try again.',
-                tone: 'error',
-              },
-        );
-      },
-      (error) =>
+    setRetry(false);
+
+    function showOutcome(correct: boolean, outcome: string, nextReviewAt?: string | null) {
+      onCheck(correct);
+      if (correct) setSolvedFen(move.after);
+      if (outcome === 'unrated') {
         setFeedback({
+          text: 'This legal move was outside the saved analysis. Try another move.',
+          tone: 'info',
+        });
+      } else if (correct) {
+        const next = nextReviewAt
+          ? ` Next review: ${reviewDate.format(new Date(nextReviewAt))}.`
+          : nextReviewAt === null
+            ? ' Puzzle mastered.'
+            : '';
+        setFeedback({ text: `Correct! You found a strong move.${next}`, tone: 'success' });
+      } else {
+        setFeedback({
+          text: 'That move is legal, but it does not solve this puzzle. Try again.',
           tone: 'error',
-          text:
-            error instanceof ApiError && error.code === 'illegal_move'
-              ? 'The server rejected that move as illegal. Try another move.'
-              : describeError(error),
-        }),
+        });
+      }
+    }
+
+    function failed(error: unknown) {
+      if (
+        scheduled &&
+        error instanceof ApiError &&
+        ['stale_cycle', 'review_not_due', 'idempotency_conflict'].includes(error.code)
+      ) {
+        pending.current = null;
+        setStale(true);
+      } else if (
+        scheduled &&
+        (!(error instanceof ApiError) ||
+          error.status === 0 ||
+          error.status === 429 ||
+          error.status >= 500)
+      ) {
+        setRetry(true);
+      } else {
+        pending.current = null;
+      }
+      setFeedback({
+        tone: 'error',
+        text:
+          error instanceof ApiError && error.code === 'illegal_move'
+            ? 'The server rejected that move as illegal. Try another move.'
+            : describeError(error),
+      });
+    }
+
+    if (!scheduled) {
+      action.run(
+        (signal) => api.checkMove(puzzle.id, moveUci(move), signal),
+        ({ correct, outcome }) => showOutcome(correct, outcome),
+        failed,
+      );
+      return;
+    }
+    const current = pending.current ?? { move, key: newUuid() };
+    pending.current = current;
+    action.run(
+      (signal) =>
+        api.trainingAttempt(
+          {
+            learnerId: scheduled.learnerId,
+            puzzleId: puzzle.id,
+            cycleId: cycleId.current,
+            move: moveUci(current.move),
+            idempotencyKey: current.key,
+          },
+          signal,
+        ),
+      (result) => {
+        pending.current = null;
+        cycleId.current = result.cycleId;
+        showOutcome(result.correct, result.outcome.toLowerCase(), result.nextReviewAt);
+      },
+      failed,
     );
+  }
+
+  function submit(move: Move) {
+    if (!locked) send(move);
   }
 
   function propose(from: Square, to: Square, piece?: string) {
@@ -266,28 +491,30 @@ function PuzzlePlay({
           }}
         />
         <div className="board-controls training-controls">
-          <button
-            className="button secondary"
-            type="button"
-            disabled={locked}
-            onClick={() => {
-              setSelected(undefined);
-              setPromotion([]);
-              setFeedback(undefined);
-              setInput('');
-            }}
-          >
-            Reset position
-          </button>
           {!solvedFen && (
-            <button
-              className="button secondary"
-              type="button"
-              disabled={action.busy}
-              onClick={advance}
-            >
-              Skip puzzle →
-            </button>
+            <>
+              <button
+                className="button secondary"
+                type="button"
+                disabled={!canClearMove}
+                onClick={() => {
+                  setSelected(undefined);
+                  setPromotion([]);
+                  setFeedback(undefined);
+                  setInput('');
+                }}
+              >
+                Clear move
+              </button>
+              <button
+                className="button secondary"
+                type="button"
+                disabled={action.busy || retry}
+                onClick={advance}
+              >
+                Skip puzzle →
+              </button>
+            </>
           )}
           {solvedFen && (
             <button className="button primary" type="button" onClick={advance}>
@@ -299,7 +526,13 @@ function PuzzlePlay({
       <aside className="card training-panel">
         <div className="section-heading">
           <h2>Puzzle {number}</h2>
-          <span className="pill">Move {puzzle.moveNumber}</span>
+          <span className="pill">
+            {scheduled
+              ? scheduled.availability === 'new'
+                ? 'New'
+                : 'Due for review'
+              : `Move ${puzzle.moveNumber}`}
+          </span>
         </div>
         <p className="muted">Select or drag a piece to play your move.</p>
         {promotion.length > 0 && (
@@ -326,6 +559,22 @@ function PuzzlePlay({
         )}
         {action.busy && <Loading>Checking your move…</Loading>}
         {feedback && <Notice tone={feedback.tone}>{feedback.text}</Notice>}
+        {retry && (
+          <button
+            className="button secondary"
+            disabled={action.busy}
+            onClick={() => {
+              if (pending.current) send(pending.current.move);
+            }}
+          >
+            Retry same move
+          </button>
+        )}
+        {stale && scheduled && (
+          <button className="button secondary" onClick={scheduled.refresh}>
+            Refresh queue
+          </button>
+        )}
         <details className="coordinate-form">
           <summary>Enter a move by coordinates</summary>
           <form onSubmit={submitText}>
@@ -351,11 +600,13 @@ function PuzzlePlay({
             </div>
           </form>
         </details>
-        <div className="session-summary">
-          <h3>This session</h3>
-          <span>{totals.solved} solved</span>
-          <span>{totals.attempted} moves checked</span>
-        </div>
+        {totals && (
+          <div className="session-summary">
+            <h3>This session</h3>
+            <span>{totals.solved} solved</span>
+            <span>{totals.attempted} moves checked</span>
+          </div>
+        )}
       </aside>
     </div>
   );

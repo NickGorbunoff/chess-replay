@@ -11,8 +11,7 @@ cp .env.example .env
 npm ci
 docker compose up -d --wait
 npx prisma migrate deploy
-npm run build
-npm start
+npm run dev
 ```
 
 In a second terminal:
@@ -26,6 +25,13 @@ A ready instance returns HTTP 200 and `{"status":"ok","database":"up"}`. Each ch
 The Compose credentials are local defaults. PostgreSQL is published on loopback port 5432 and uses a named volume. Set `PORT` in `.env` to change the API port. If port 5432 is occupied, change the host port in `compose.yaml` and match it in `DATABASE_URL`. The local setup uses the default `public` schema. Each app connection sets its PostgreSQL session time zone to UTC.
 
 Use Ctrl+C to stop the API, then run `docker compose down` to stop PostgreSQL. The named volume persists across restarts.
+
+On macOS and Linux, `npm run dev` generates the Prisma client and builds the API
+on startup. TypeScript recompiles backend source changes and Node restarts Nest
+after a successful emit. Type errors leave the last successful build running.
+Restart the command after changing the backend `.env` or Prisma schema, and run
+`npx prisma migrate deploy` when you add a migration. For a one-time production
+build, use `npm run build` followed by `npm start`.
 
 ## Checks
 
@@ -469,8 +475,7 @@ npm ci
 npm --prefix frontend ci
 docker compose up -d --wait postgres
 npx prisma migrate deploy
-npm run build
-npm start
+npm run dev
 ```
 
 In a second terminal:
@@ -478,6 +483,9 @@ In a second terminal:
 ```sh
 npm --prefix frontend run dev
 ```
+
+Vite applies React and CSS changes in the browser as you save them. Keep both
+development commands running while editing the app.
 
 Open [http://127.0.0.1:5173](http://127.0.0.1:5173). By default, Vite forwards requests
 under `/api` to `http://127.0.0.1:3000` and strips the prefix. For a different backend port,
@@ -522,16 +530,171 @@ prefix when forwarding.
 2. Open **Games**, choose a game, and use the move arrows and **Flip board**.
 3. Choose the selected player's side and select **Start analysis**. After completion,
    select a mistake to go back to that position and choose **Generate exercises**.
-4. Open **Training**. Play another legal move and confirm that the original board is
-   restored. Play the correct move and confirm that the solved position remains. Select
-   **Next puzzle**. For a development check, the review page shows the played and
-   recommended moves for the relevant ply. Generate exercises from more games if the
-   queue has fewer than two.
+4. Open **Training** for the selected player. In **Scheduled training**, play the
+   original mistake from the game and confirm that the board resets. Play an accepted
+   move and confirm that the solved position and the next review date appear. The game
+   review page shows the played and recommended moves for the relevant ply.
+5. Open **Attempt history**, reload the page, and confirm both attempts remain. Return
+   to Dashboard to confirm that the puzzle is upcoming and the attempt counts are
+   updated. **Free practice** also lets you try scheduled and mastered exercises.
 
-The profile is a public username stored in the browser. Session counters reset when
-training is reopened. Dashboard totals traverse the existing cursor APIs. The Games
+Game totals on Dashboard traverse the existing cursor APIs. The Games
 list requests analysis history per visible game because game metadata has no analysis
 status field. Analysis and generation show a busy state and support manual history
 refresh; runs can fail or time out, and the number of usable puzzles depends on the
 game and search settings. Chromium tablet emulation covers touch and layout. Physical
 iPad Safari remains a separate verification step.
+
+## Persistent training
+
+The NestJS Training module handles learner lookup, queue, attempts, statistics and
+history. Its repository owns PostgreSQL access. The scheduler uses an injected
+server clock and can be tested independently. The module reuses the saved exercise
+and existing puzzle verifier. Stockfish is needed for generating exercises from
+game analysis, and submitting an attempt uses the saved answers.
+
+### Learner identity and storage
+
+Each browser stores a random UUID in `localStorage`. The API resolves a learner
+from that UUID and the selected, normalized Chess.com username. Switching back to a
+profile in the same browser resumes its progress. PostgreSQL keeps progress across
+API restarts. Clearing site data, opening another browser profile, or serving the
+app from a different origin creates a new local identity. If browser storage is
+unavailable, the UI warns that its temporary identity lasts only for the open page.
+
+This local model provides no authentication or authorization. A public username
+does not establish Chess.com account ownership. Anyone who obtains a learner ID
+can access its progress through this API, and people sharing a browser profile
+also share its local identity. Use the app on a trusted local network. An account
+system can link existing learner IDs to an authenticated account through an
+explicit linking step, with access checks on the server.
+
+The migration adds `Learner`, append-only `PuzzleAttempt` history and one
+`PuzzleReview` per learner and puzzle. A unique learner and key pair protects
+idempotency, and review and attempt indexes support due lookups and history.
+PostgreSQL stores times as `timestamptz`; the API serializes them in UTC. Deleting a
+learner or source puzzle cascades to its attempts and review states. Importing
+games does not depend on learner identity.
+
+### Review rules
+
+| Result | Stage and next review |
+| --- | --- |
+| New puzzle | Stage 0, immediately available |
+| First successful review | Stage 1, in 1 day |
+| Second successful review | Stage 2, in 3 days |
+| Third successful review | Stage 3, in 7 days |
+| Fourth successful review | Stage 4, mastered with no next date |
+| Incorrect legal move | Stage 0, due immediately |
+| Legal move with no saved assessment | Recorded as `UNRATED`. Existing stage and due date are preserved. A first such attempt keeps the puzzle immediately due at stage 0. |
+
+Each day is 24 hours measured from the time of the successful attempt. A review
+is due at its exact scheduled instant and remains due until the player succeeds.
+Progress labels use the browser's locale for display. Invalid or illegal moves and
+failed writes do not record attempts. If the connection breaks after a commit,
+retry the same payload and key to recover the saved result.
+
+Skipping advances only the current UI session and leaves the exercise available on
+the next queue refresh. Free practice uses `POST /puzzles/:id/check` without
+recording attempts or advancing reviews. This is how players can practice future,
+mastered, and review-only exercises.
+
+### Training API
+
+- `POST /learners` accepts `{"browserId":"<uuid>","username":"Hikaru"}` and returns
+  `{"id":"<learner-uuid>","username":"hikaru"}`. Repeating the request returns
+  the same learner.
+- `GET /training/queue?learnerId=<uuid>&limit=20` returns `{puzzles,nextCursor}`.
+  Each puzzle includes `id`, `gameId`, `initialFen`, `color`, `moveNumber`,
+  `availability` (`due` or `new`), `stage`, `cycleId` and `nextReviewAt`.
+  Only graded exercises for the selected profile and its side to move are
+  eligible. Due reviews come first by due time and puzzle ID ascending. New
+  puzzles follow by ID ascending. Future, mastered and review-only exercises are
+  excluded. The response omits solutions, played mistakes and principal variations.
+- `POST /training/attempts` accepts `learnerId`, `puzzleId`, a lowercase UCI
+  `move`, a client-generated UUID `idempotencyKey` and `cycleId` from the queue.
+  Use JSON null for an unattempted puzzle. The response includes the attempt
+  `id`, `correct`, `outcome` (`CORRECT`, `INCORRECT` or `UNRATED`),
+  `attemptedAt` and resulting `stage`, `cycleId`, `status` and
+  `nextReviewAt`. Use the returned cycle ID on the next attempt.
+- `GET /training/progress?learnerId=<uuid>` returns `totalPuzzles` (all eligible
+  graded exercises), `newPuzzles` (never attempted), `duePuzzles` (due now,
+  including overdue), `scheduledPuzzles` (future), `masteredPuzzles` and
+  `availablePuzzles` (new plus due). `totalAttempts` counts all recorded legal
+  attempts. `correctAttempts` and `incorrectAttempts` count graded outcomes.
+  `accuracy` is correct divided by correct plus incorrect, or null until there
+  is a graded attempt.
+- `GET /training/history?learnerId=<uuid>&limit=20` returns `{attempts,nextCursor}`,
+  sorted by attempt time and ID descending. Each item includes the attempt and
+  puzzle IDs, game ID, move number, color, submitted UCI move, outcome, attempt time,
+  the half-move index (`ply`), and the stage and next review date after that
+  attempt. In the browser, each row opens the recorded game at the position
+  before that half-move.
+
+Queue and history accept limits from 1 to 50. Pass the opaque `nextCursor` as
+`cursor` on the next request or reload from the beginning to see current results.
+The queue is live, so a newly due review ahead of the cursor appears on refresh.
+
+Successful requests return HTTP 200. Malformed input returns 400, illegal moves
+return 422, missing learners or ineligible puzzles return 404, and stale cycles,
+not-yet-due or mastered reviews, and reused keys with changed payload return 409.
+Database unavailability returns a sanitized 503.
+
+Move verification happens before the transaction. The database transaction locks
+the learner row, checks for a saved response, rechecks eligibility and the review
+cycle, and writes the attempt and review together. A successful move changes the
+cycle, so concurrent correct submissions cannot both advance it. The same key,
+puzzle, move and submitted cycle return the original result, even if a later
+attempt has already changed the schedule.
+
+### Local verification
+
+Start the app with the commands in [Run locally](#run-locally) and follow the
+[browser smoke test](#browser-smoke-test-with-real-data). The API can also be
+queried directly after generating puzzles for the selected username:
+
+```sh
+BROWSER_ID=$(node -p 'crypto.randomUUID()')
+LEARNER_ID=$(curl -fsS http://127.0.0.1:3000/learners \
+  -H 'Content-Type: application/json' \
+  -d "{\"browserId\":\"$BROWSER_ID\",\"username\":\"Hikaru\"}" \
+  | node -pe 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).id')
+curl -fsS "http://127.0.0.1:3000/training/queue?learnerId=$LEARNER_ID"
+curl -fsS "http://127.0.0.1:3000/training/progress?learnerId=$LEARNER_ID"
+curl -fsS "http://127.0.0.1:3000/training/history?learnerId=$LEARNER_ID"
+```
+
+To submit to the first queued puzzle, set `MOVE` to a legal UCI move for that
+position. Rerun the same POST with the same variables to verify an identical
+response. Fetch the queue again for the current cycle before submitting a
+different move, and generate a fresh key for that submission.
+
+```sh
+QUEUE=$(curl -fsS "http://127.0.0.1:3000/training/queue?learnerId=$LEARNER_ID")
+PUZZLE_ID=$(node -pe 'JSON.parse(process.argv[1]).puzzles[0].id' "$QUEUE")
+CYCLE_ID=$(node -pe 'JSON.stringify(JSON.parse(process.argv[1]).puzzles[0].cycleId)' "$QUEUE")
+printf 'UCI move: '
+read -r MOVE
+ATTEMPT_KEY=$(node -p 'crypto.randomUUID()')
+curl -fsS http://127.0.0.1:3000/training/attempts \
+  -H 'Content-Type: application/json' \
+  -d "{\"learnerId\":\"$LEARNER_ID\",\"puzzleId\":\"$PUZZLE_ID\",\"cycleId\":$CYCLE_ID,\"move\":\"$MOVE\",\"idempotencyKey\":\"$ATTEMPT_KEY\"}"
+```
+
+Run the full suites in [Reproduce the CI checks locally](#reproduce-the-ci-checks-locally).
+To exercise the complete review lifecycle immediately, use the fixed clock in the
+PostgreSQL integration test. From the repository root with Node.js 24:
+
+```sh
+test -f .env || cp .env.example .env
+docker compose up -d --wait postgres-test
+npm run build
+node --env-file-if-exists=.env --test \
+  --test-name-pattern='persists attempts and advances deterministically' \
+  test/games.integration.test.js
+```
+
+The test applies migrations to a temporary database through `TEST_DATABASE_URL`,
+moves the clock across each due date, and drops the temporary database afterward.
+Set `TEST_DATABASE_URL` in `.env` as shown in `.env.example`. The application has
+no clock override endpoint or review notification.

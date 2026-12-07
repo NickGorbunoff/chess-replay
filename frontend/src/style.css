@@ -877,3 +877,23 @@ input::placeholder {
     flex-basis: 140px;
   }
 }
+
+.training-progress {
+  margin-top: 20px;
+}
+
+.training-progress dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 12px;
+}
+
+.training-progress dt {
+  color: var(--muted);
+}
+
+.training-progress dd {
+  margin: 4px 0 0;
+  font-size: 1.2rem;
+  font-weight: 650;
+}

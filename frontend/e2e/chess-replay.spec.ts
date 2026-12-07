@@ -8,6 +8,12 @@ import {
   pgn,
   puzzle,
   puzzleId,
+  trainingLearner,
+  trainingStats,
+  newTrainingPuzzle,
+  dueTrainingPuzzle,
+  trainingCycle,
+  date,
 } from '../src/test/fixtures';
 
 test('imports, replays, generates and solves a puzzle across desktop and touch layouts', async ({
@@ -62,8 +68,14 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
     if (pathname === `/api/analyses/${analysisId}`) return route.fulfill({ json: analysis });
     if (pathname === '/api/puzzles')
       return route.fulfill({ json: { puzzles: [puzzle, blackPuzzle], nextCursor: null } });
-    if (pathname.endsWith('/check')) {
-      expect(body).toHaveProperty('move');
+    if (pathname === '/api/learners') return route.fulfill({ json: trainingLearner });
+    if (pathname === '/api/training/progress') return route.fulfill({ json: trainingStats });
+    if (pathname === '/api/training/queue') {
+      return route.fulfill({
+        json: { puzzles: [newTrainingPuzzle, dueTrainingPuzzle], nextCursor: null },
+      });
+    }
+    if (pathname === '/api/training/attempts') {
       if (
         typeof body !== 'object' ||
         body === null ||
@@ -72,11 +84,20 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
       ) {
         throw new Error('Expected a move');
       }
+      expect(body).toHaveProperty('idempotencyKey');
+      expect(body).toHaveProperty('cycleId', checks.length ? trainingCycle : null);
       checks.push(body.move);
+      const correct = body.move === 'h5f7';
       return route.fulfill({
         json: {
-          correct: body.move === 'h5f7',
-          outcome: body.move === 'h5f7' ? 'correct' : 'incorrect',
+          id: trainingCycle,
+          correct,
+          outcome: correct ? 'CORRECT' : 'INCORRECT',
+          attemptedAt: date,
+          stage: correct ? 1 : 0,
+          cycleId: trainingCycle,
+          nextReviewAt: correct ? '2026-12-06T13:00:00.000Z' : date,
+          status: correct ? 'scheduled' : 'due',
         },
       });
     }
@@ -141,6 +162,7 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
     await f7.click();
   }
   await expect(page.getByText(/Correct! You found/)).toBeVisible();
+  await expect(page.getByText(/Next review:/)).toBeVisible();
   await expect(f7.locator('[data-piece="wQ"]')).toBeVisible();
   expect(checks).toEqual(['h5h3', 'h5f7']);
   await page.getByRole('button', { name: /Next puzzle/ }).click();

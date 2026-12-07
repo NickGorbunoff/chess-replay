@@ -2,6 +2,7 @@ import { Link, NavLink, Outlet, Route, Routes, useParams } from 'react-router';
 import { Dashboard } from '../features/dashboard/dashboard';
 import { Games } from '../features/games/games';
 import { GameDetails } from '../features/games/game-details';
+import { TrainingHistory } from '../features/training/progress';
 import { Training } from '../features/training/training';
 import { PlayerProvider, usePlayer } from './player';
 import { Empty } from './ui';
@@ -65,6 +66,7 @@ export function App() {
         <Route path="games" element={<Games key={username} username={username} />} />
         <Route path="games/:id" element={<DetailsRoute />} />
         <Route path="training" element={<Training key={username} username={username} />} />
+        <Route path="training/history" element={<TrainingHistory username={username} />} />
         <Route
           path="*"
           element={

@@ -68,7 +68,35 @@ function paged(path: string, username: string, limit: number, cursor?: string) {
   return `${path}?${query}`;
 }
 
+function trainingPage(path: string, learnerId: string, cursor?: string) {
+  const query = new URLSearchParams({ learnerId, limit: '12' });
+  if (cursor) query.set('cursor', cursor);
+  return `${path}?${query}`;
+}
+
 export const api = {
+  learner: (browserId: string, username: string, signal: AbortSignal) =>
+    request('/learners', contract.learner, signal, { browserId, username }),
+  trainingQueue: (learnerId: string, signal: AbortSignal, cursor?: string) =>
+    request(trainingPage('/training/queue', learnerId, cursor), contract.trainingQueue, signal),
+  trainingProgress: (learnerId: string, signal: AbortSignal) =>
+    request(
+      `/training/progress?${new URLSearchParams({ learnerId })}`,
+      contract.trainingProgress,
+      signal,
+    ),
+  trainingHistory: (learnerId: string, signal: AbortSignal, cursor?: string) =>
+    request(trainingPage('/training/history', learnerId, cursor), contract.trainingHistory, signal),
+  trainingAttempt: (
+    body: {
+      learnerId: string;
+      puzzleId: string;
+      cycleId: string | null;
+      idempotencyKey: string;
+      move: string;
+    },
+    signal: AbortSignal,
+  ) => request('/training/attempts', contract.trainingAttempt, signal, body),
   importGames: (username: string, signal: AbortSignal) =>
     request('/games/import', contract.imported, signal, { username, limit: 20 }),
   games: (username: string, limit: number, signal: AbortSignal, cursor?: string) =>

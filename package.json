@@ -11,8 +11,10 @@
     "prebuild": "npm run prisma:generate",
     "build": "tsc",
     "start": "node --env-file-if-exists=.env dist/main.js",
+    "predev": "npm run build -- --noEmitOnError",
+    "dev": "sh scripts/dev.sh",
     "pretest": "npm run build",
-    "test": "node --test test/health.test.js test/chesscom.client.test.js test/python-analyzer.test.js",
+    "test": "node --test test/health.test.js test/chesscom.client.test.js test/python-analyzer.test.js test/training.schedule.test.js",
     "pretest:integration": "docker compose up -d --wait postgres-test && npm run build",
     "test:integration": "node --env-file-if-exists=.env --test test/games.integration.test.js"
   },

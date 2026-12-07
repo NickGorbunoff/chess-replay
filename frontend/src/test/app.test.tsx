@@ -16,6 +16,12 @@ import {
   promotionFen,
   puzzle,
   puzzleId,
+  trainingLearner,
+  trainingCycle,
+  trainingStats,
+  newTrainingPuzzle,
+  dueTrainingPuzzle,
+  date,
 } from './fixtures';
 
 function start(
@@ -65,6 +71,8 @@ describe('Dashboard and games', () => {
           expect(init?.body).toBe('{"username":"hikaru","limit":20}');
           return response.promise;
         }
+        if (url.pathname === '/api/learners') return trainingLearner;
+        if (url.pathname === '/api/training/progress') return trainingStats;
         expect(url.searchParams.get('username')).toBe('hikaru');
         return url.pathname === '/api/games'
           ? { games: [game], nextCursor: null }
@@ -84,7 +92,7 @@ describe('Dashboard and games', () => {
       scanStatus: 'complete',
     });
     expect(await screen.findByText('1 imported · 1 already stored')).toBeVisible();
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(5));
     expect(localStorage.getItem('chessreplay.player')).toBe('hikaru');
     expect(screen.getByRole('link', { name: /1 ready puzzles/ })).toBeVisible();
   });
@@ -202,7 +210,7 @@ describe('Dashboard and games', () => {
 describe('Training', () => {
   it('loads FEN, checks a legal wrong move and then solves, blocks duplicates and never loads analysis or PGN', async () => {
     const answer = deferred<object>();
-    const { user, fetcher } = start('/training', (url, init) => {
+    const { user, fetcher } = start('/training?mode=practice', (url, init) => {
       if (url.pathname === '/api/puzzles')
         return {
           puzzles: [
@@ -247,7 +255,7 @@ describe('Training', () => {
   });
 
   it('offers every promotion, sends the chosen underpromotion in UCI and displays the promoted piece', async () => {
-    const { user, fetcher } = start('/training', (url, init) => {
+    const { user, fetcher } = start('/training?mode=practice', (url, init) => {
       if (url.pathname === '/api/puzzles')
         return { puzzles: [{ ...puzzle, initialFen: promotionFen }], nextCursor: null };
       expect(init?.body).toBe('{"move":"a7a8n"}');
@@ -271,7 +279,7 @@ describe('Training', () => {
       ?.moves({ square: 'a7', verbose: true })
       .find((move) => move.promotion === 'n');
     expect(move && moveUci(move)).toBe('a7a8n');
-    const { user, fetcher } = start('/training', (url) =>
+    const { user, fetcher } = start('/training?mode=practice', (url) =>
       url.pathname === '/api/puzzles'
         ? { puzzles: [puzzle], nextCursor: null }
         : Response.json({ code: 'illegal_move', message: 'Illegal move' }, { status: 422 }),
@@ -294,7 +302,7 @@ describe('Training', () => {
 it('cancels the current request on navigation and ignores late responses, including under Strict Mode', async () => {
   const pending = deferred<object>();
   let requestSignal: AbortSignal | null | undefined;
-  const { user, fetcher } = start('/training', (url, init) => {
+  const { user, fetcher } = start('/training?mode=practice', (url, init) => {
     if (url.pathname === '/api/puzzles' && url.searchParams.get('limit') === '12') {
       requestSignal = init?.signal;
       return pending.promise;
@@ -316,14 +324,17 @@ it('cancels the current request on navigation and ignores late responses, includ
 });
 
 it('surfaces invalid API payloads without rendering corrupt puzzle state', async () => {
-  start('/training', () => ({ puzzles: [{ ...puzzle, initialFen: null }], nextCursor: null }));
+  start('/training?mode=practice', () => ({
+    puzzles: [{ ...puzzle, initialFen: null }],
+    nextCursor: null,
+  }));
   expect(await screen.findByRole('alert')).toHaveTextContent(
     'ChessReplay returned an unexpected response.',
   );
 });
 
 it('uses the puzzle cursor to load the next page and then ends the session', async () => {
-  const { user, fetcher } = start('/training', (url) => {
+  const { user, fetcher } = start('/training?mode=practice', (url) => {
     expect(url.searchParams.get('username')).toBe('hikaru');
     return url.searchParams.get('cursor') === blackPuzzle.id
       ? { puzzles: [blackPuzzle], nextCursor: null }
@@ -338,7 +349,7 @@ it('uses the puzzle cursor to load the next page and then ends the session', asy
 });
 
 it('opens a review without grading and plays a saved continuation on the board', async () => {
-  const { user, fetcher } = start('/training', (url) => {
+  const { user, fetcher } = start('/training?mode=practice', (url) => {
     if (url.pathname === '/api/puzzles')
       return { puzzles: [{ ...puzzle, mode: 'review' }], nextCursor: null };
     expect(url.pathname).toBe(`/api/puzzles/${puzzleId}/review`);
@@ -360,4 +371,204 @@ it('opens a review without grading and plays a saved continuation on the board',
   expect(coordinates(board, 'h3').querySelector('[data-piece="wQ"]')).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Check move' })).not.toBeInTheDocument();
   expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+it('retries the same failed submission, updates the cycle, and displays the saved schedule', async () => {
+  const submitted: unknown[] = [];
+  let checked = 0;
+  const freshCycle = 'a7e52cc7-e56b-4ce8-acab-bda201be2723';
+  const network = deferred<Response>();
+  const { user, fetcher } = start('/training', (url, init) => {
+    if (url.pathname === '/api/learners') return trainingLearner;
+    expect(url.searchParams.get('learnerId') ?? trainingLearner.id).toBe(trainingLearner.id);
+    if (url.pathname === '/api/training/progress')
+      return {
+        ...trainingStats,
+        duePuzzles: checked,
+        newPuzzles: checked ? 0 : 1,
+      };
+    if (url.pathname === '/api/training/queue')
+      return {
+        puzzles: [newTrainingPuzzle, dueTrainingPuzzle],
+        nextCursor: null,
+      };
+    if (url.pathname === '/api/training/attempts') {
+      expect(typeof init?.body).toBe('string');
+      if (typeof init?.body !== 'string') throw new Error('Expected attempt');
+      const body: unknown = JSON.parse(init.body);
+      submitted.push(body);
+      if (submitted.length === 1) return network.promise;
+      const correct = submitted.length === 3;
+      checked = correct ? 0 : 1;
+      return {
+        id: trainingCycle,
+        correct,
+        outcome: correct ? 'CORRECT' : 'INCORRECT',
+        attemptedAt: date,
+        stage: correct ? 1 : 0,
+        cycleId: correct ? freshCycle : trainingCycle,
+        nextReviewAt: correct ? '2026-12-06T13:00:00.000Z' : date,
+        status: correct ? 'scheduled' : 'due',
+      };
+    }
+    throw new Error(`Unexpected endpoint ${url.pathname}`);
+  });
+  const board = await screen.findByRole('group', { name: 'Chessboard, white at bottom' });
+  expect(screen.getByText('New', { exact: true })).toBeVisible();
+  await user.click(coordinates(board, 'h5'));
+  fireEvent.click(coordinates(board, 'h3'));
+  fireEvent.click(coordinates(board, 'h3'));
+  expect(submitted).toHaveLength(1);
+  network.resolve(
+    Response.json({ code: 'database_error', message: 'Unavailable' }, { status: 503 }),
+  );
+  const retry = await screen.findByRole('button', { name: 'Retry same move' });
+  await user.click(retry);
+  expect(await screen.findByText(/does not solve/)).toBeVisible();
+  expect(submitted[1]).toEqual(submitted[0]);
+  expect(coordinates(board, 'h5').querySelector('[data-piece="wQ"]')).toBeVisible();
+  expect(await screen.findByText('1 due now · 0 new')).toBeVisible();
+
+  await user.click(coordinates(board, 'h5'));
+  await user.click(coordinates(board, 'f7'));
+  expect(await screen.findByText(/Next review:/)).toBeVisible();
+  expect(submitted[2]).toEqual(expect.objectContaining({ cycleId: trainingCycle, move: 'h5f7' }));
+  expect(submitted[0]).toEqual(expect.objectContaining({ cycleId: null, move: 'h5h3' }));
+  expect(coordinates(board, 'f7').querySelector('[data-piece="wQ"]')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: /Next puzzle/ }));
+  expect(await screen.findByText('Due for review')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: /Skip puzzle/ }));
+  expect(await screen.findByRole('heading', { name: 'End of the training queue' })).toBeVisible();
+  expect(submitted).toHaveLength(3);
+  await user.click(screen.getByRole('button', { name: 'Refresh queue' }));
+  expect(await screen.findByText('New', { exact: true })).toBeVisible();
+  expect(fetcher.mock.calls.every(([url]) => !url.includes('/analyses'))).toBe(true);
+});
+
+it('opens a game from attempt history at the position before the original mistake', async () => {
+  const { user } = start('/training/history', (url) => {
+    switch (url.pathname) {
+      case '/api/learners':
+        return trainingLearner;
+      case '/api/training/history':
+        return {
+          attempts: [
+            {
+              id: trainingCycle,
+              puzzleId,
+              gameId,
+              ply: 7,
+              moveNumber: 4,
+              color: 'WHITE',
+              move: 'h5f7',
+              outcome: 'CORRECT',
+              attemptedAt: date,
+              stageAfter: 1,
+              nextReviewAfter: date,
+            },
+          ],
+          nextCursor: null,
+        };
+      case `/api/games/${gameId}`:
+        return { ...game, pgn };
+      case `/api/games/${gameId}/analyses`:
+        return [];
+      default:
+        throw new Error(`Unexpected endpoint ${url.pathname}`);
+    }
+  });
+  const attempt = await screen.findByRole('link', { name: 'Move 4 · white' });
+  expect(attempt).toHaveAttribute('href', `/games/${gameId}?beforePly=7`);
+  await user.click(attempt);
+
+  const board = await screen.findByRole('group', { name: 'Chessboard, white at bottom' });
+  expect(coordinates(board, 'h5').querySelector('[data-piece="wQ"]')).toBeVisible();
+  expect(screen.getByText('Move 3 · Nf6')).toBeVisible();
+  await user.click(screen.getByRole('button', { name: 'Next move' }));
+  expect(screen.getByText('Move 4 · Qh3')).toBeVisible();
+});
+
+it('marks the active training mode and clears a draft move without checking it', async () => {
+  const { user, fetcher } = start('/training', (url) => {
+    switch (url.pathname) {
+      case '/api/learners':
+        return trainingLearner;
+      case '/api/training/progress':
+        return trainingStats;
+      case '/api/training/queue':
+        return { puzzles: [newTrainingPuzzle], nextCursor: null };
+      case '/api/puzzles':
+        return { puzzles: [puzzle], nextCursor: null };
+      default:
+        throw new Error(`Unexpected endpoint ${url.pathname}`);
+    }
+  });
+  const modes = screen.getByRole('navigation', { name: 'Training modes' });
+  const scheduled = within(modes).getByRole('link', { name: 'Scheduled training' });
+  const practice = within(modes).getByRole('link', { name: 'Free practice' });
+  expect(scheduled).toHaveAttribute('aria-current', 'page');
+  expect(await screen.findByText('New', { exact: true })).toBeVisible();
+  await user.click(practice);
+  expect(practice).toHaveAttribute('aria-current', 'page');
+  expect(scheduled).not.toHaveAttribute('aria-current');
+  expect(await screen.findByRole('heading', { name: 'This session' })).toBeVisible();
+
+  const clear = screen.getByRole('button', { name: 'Clear move' });
+  expect(clear).toBeDisabled();
+  await user.click(screen.getByText('Enter a move by coordinates'));
+  const input = screen.getByLabelText('UCI move');
+  await user.type(input, 'h5');
+  expect(clear).toBeEnabled();
+  await user.click(clear);
+  expect(input).toHaveValue('');
+  expect(clear).toBeDisabled();
+  expect(fetcher.mock.calls.every(([url]) => !/\/(check|attempts)$/.test(url))).toBe(true);
+
+  await user.click(scheduled);
+  expect(scheduled).toHaveAttribute('aria-current', 'page');
+  expect(await screen.findByText('New', { exact: true })).toBeVisible();
+});
+
+it('recovers the same learner on reload, and changing the username selects a different learner', async () => {
+  const browserIds: string[] = [];
+  const calls: string[] = [];
+  const secondId = '5102040b-ec3b-41fd-8882-dd804c252af3';
+  function handler(url: URL, init?: RequestInit) {
+    if (url.pathname === '/api/learners') {
+      if (typeof init?.body !== 'string') throw new Error('Expected learner request');
+      const body: unknown = JSON.parse(init.body);
+      if (
+        typeof body !== 'object' ||
+        body === null ||
+        !('browserId' in body) ||
+        typeof body.browserId !== 'string' ||
+        !('username' in body) ||
+        typeof body.username !== 'string'
+      ) {
+        throw new Error('Invalid learner request');
+      }
+      browserIds.push(body.browserId);
+      return {
+        id: body.username === 'hikaru' ? trainingLearner.id : secondId,
+        username: body.username,
+      };
+    }
+    const id = url.searchParams.get('learnerId');
+    if (url.pathname === '/api/training/queue') {
+      if (id) calls.push(id);
+      return { puzzles: [], nextCursor: null };
+    }
+    return { ...trainingStats, duePuzzles: id === trainingLearner.id ? 2 : 0, newPuzzles: 0 };
+  }
+  const first = start('/training', handler);
+  expect(await screen.findByText('2 due now · 0 new')).toBeVisible();
+  expect(await screen.findByRole('heading', { name: 'No puzzles due or new' })).toBeVisible();
+  first.unmount();
+  const second = start('/training', handler);
+  expect(await screen.findByText('2 due now · 0 new')).toBeVisible();
+  second.unmount();
+  start('/training', handler, 'someone_else');
+  expect(await screen.findByText('0 due now · 0 new')).toBeVisible();
+  expect(new Set(browserIds).size).toBe(1);
+  expect(calls).toEqual([trainingLearner.id, trainingLearner.id, secondId]);
 });

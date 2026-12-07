@@ -1,25 +1,11 @@
 import type { ServerResponse } from 'node:http';
-import { BadRequestException, Body, Controller, Get, HttpCode, HttpException, Param, Post, Query, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post, Query, Res } from '@nestjs/common';
 import { isUciMove } from '../analysis/analysis-contract.js';
 import { normalizeChessComUsername } from '../games/chesscom/chesscom.client.js';
 import { isRecord } from './puzzle-contract.js';
-import { PuzzleError, PuzzlesService } from './puzzles.service.js';
+import { respond } from './puzzle-http.js';
+import { PuzzlesService } from './puzzles.service.js';
 
-const errors: Record<PuzzleError['code'], [number, string]> = {
-  analysis_not_found: [404, 'Analysis not found'],
-  analysis_not_completed: [409, 'Analysis has not completed'],
-  puzzle_not_found: [404, 'Puzzle not found'],
-  review_only: [409, 'This exercise is for review'],
-  analysis_capacity_reached: [429, 'All local analysis slots are in use'],
-  illegal_move: [422, 'The move is illegal in this position'],
-  database_error: [503, 'Could not access or save puzzle data'],
-  analyzer_unavailable: [503, 'The local analyzer is unavailable'],
-  analyzer_timeout: [504, 'Puzzle validation exceeded its time limit'],
-  analyzer_failed: [502, 'The local analyzer failed'],
-  invalid_analyzer_output: [502, 'The local analyzer returned invalid output'],
-  analyzer_output_limit: [502, 'The local analyzer exceeded an output limit'],
-  analysis_cancelled: [503, 'Puzzle validation was cancelled'],
-};
 
 function invalid(message: string): never {
   throw new BadRequestException({ code: 'invalid_input', message });
@@ -38,16 +24,6 @@ function integer(value: unknown, name: string, min: number, max: number, fallbac
     invalid(`${name} must be an integer from ${min} to ${max}`);
   }
   return value;
-}
-
-async function respond<T>(operation: Promise<T>): Promise<T> {
-  try {
-    return await operation;
-  } catch (error) {
-    if (!(error instanceof PuzzleError)) throw error;
-    const [status, message] = errors[error.code];
-    throw new HttpException({ code: error.code, message, ...(error.progress && { progress: error.progress }) }, status);
-  }
 }
 
 async function cancellable<T>(response: ServerResponse, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
