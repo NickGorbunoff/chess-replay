@@ -11,11 +11,13 @@
     "prebuild": "npm run prisma:generate",
     "build": "tsc",
     "start": "node --env-file-if-exists=.env dist/main.js",
+    "start:worker": "node --env-file-if-exists=.env dist/worker.js",
+    "dev:worker": "node --watch --env-file-if-exists=.env dist/worker.js",
     "predev": "npm run build -- --noEmitOnError",
     "dev": "sh scripts/dev.sh",
     "pretest": "npm run build",
-    "test": "node --test test/health.test.js test/chesscom.client.test.js test/python-analyzer.test.js test/training.schedule.test.js",
-    "pretest:integration": "docker compose up -d --wait postgres-test && npm run build",
+    "test": "node --test test/health.test.js test/chesscom.client.test.js test/python-analyzer.test.js test/training.schedule.test.js test/background.test.js",
+    "pretest:integration": "docker compose up -d --wait postgres-test redis-test && npm run build",
     "test:integration": "node --env-file-if-exists=.env --test test/games.integration.test.js"
   },
   "dependencies": {
@@ -24,6 +26,8 @@
     "@nestjs/platform-express": "12.6.0",
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
+    "bullmq": "6.7.13",
+    "ioredis": "6.1.1",
     "pg": "^8.0.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2"

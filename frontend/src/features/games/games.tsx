@@ -116,17 +116,20 @@ function GamesList({ username }: { username: string }) {
 function GameStatus({ id }: { id: string }) {
   const { result } = useLoad(id, (signal) => api.analyses(id, signal));
   const status = result.status === 'ready' ? result.data[0]?.status : undefined;
-  const labels = { COMPLETE: 'Analyzed', RUNNING: 'Running', FAILED: 'Failed' };
-  const label =
-    status === 'COMPLETED'
-      ? labels.COMPLETE
-      : status
-        ? labels[status]
-        : result.status === 'ready'
-          ? 'Not analyzed'
-          : result.status === 'error'
-            ? 'Unavailable'
-            : 'Loading…';
+  const labels = {
+    COMPLETED: 'Analyzed',
+    QUEUED: 'Queued',
+    RUNNING: 'Running',
+    RETRYING: 'Retrying',
+    FAILED: 'Failed',
+  };
+  const label = status
+    ? labels[status]
+    : result.status === 'ready'
+      ? 'Not analyzed'
+      : result.status === 'error'
+        ? 'Unavailable'
+        : 'Loading…';
   return (
     <span className={`game-status${status === 'COMPLETED' ? ' game-status--ready' : ''}`}>
       {label}

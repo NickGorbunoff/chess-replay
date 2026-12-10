@@ -27,9 +27,14 @@ export const imported = z.object({
   scanStatus: z.enum(['complete', 'archive_limit_reached', 'deadline_reached']),
 });
 
+const operationStatus = z.enum(['QUEUED', 'RUNNING', 'RETRYING', 'FAILED', 'COMPLETED']);
+export type OperationStatus = z.infer<typeof operationStatus>;
+
 export const analysisSummary = z.object({
   id,
-  status: z.enum(['RUNNING', 'FAILED', 'COMPLETED']),
+  status: operationStatus,
+  attempts: count,
+  retryable: z.boolean(),
   scope: z.enum(['BOTH', 'WHITE', 'BLACK']),
   mistakeCount: count,
   createdAt: date,
@@ -60,20 +65,33 @@ export const analysisDetails = analysisSummary.extend({
 });
 export const analysisRun = z.object({
   id,
-  status: z.literal('COMPLETED'),
+  status: operationStatus,
+  statusUrl: z.string(),
   durationMs: count.nullable(),
   mistakeCount: count,
   reused: z.boolean(),
 });
-export const generated = z.object({
+export const acceptedRetry = z.object({ id, status: z.literal('QUEUED'), statusUrl: z.string() });
+export const generation = z.object({
+  id,
+  status: operationStatus,
+  attempts: count,
+  failureCode: z.string().nullable(),
+  retryable: z.boolean(),
+  totalCount: count,
+  processedCount: count,
+  failedCount: count,
   createdCount: count,
   existingCount: count,
   rejectedCount: count,
   reviewCount: count,
   puzzleIds: z.array(id),
-  rejections: z.array(z.object({ ply: positive, reason: z.string() })),
+  rejections: z.array(z.object({ ply: positive, reason: z.string().nullable() })),
   nextAfterPly: positive.nullable(),
 });
+export const generations = z.array(generation);
+export type Generation = z.infer<typeof generation>;
+
 export const puzzle = z.object({
   id,
   initialFen: z.string().min(1),

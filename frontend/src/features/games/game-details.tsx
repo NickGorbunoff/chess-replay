@@ -1,20 +1,15 @@
 import { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { api, describeError } from '../../api/client';
-import type { AnalysisSummary, Game } from '../../api/contracts';
+import type { AnalysisSummary, Game, Generation } from '../../api/contracts';
 import { useAction, useLoad } from '../../api/hooks';
+import { pending, useOperationPolling } from '../../api/operation-polling';
 import { usePlayer } from '../../app/player';
 import { displayDate, Loading, Notice } from '../../app/ui';
 import { Board } from '../../chess/board';
 import { replay } from '../../chess/position';
 
 type Scope = 'white' | 'black' | 'both';
-interface Generation {
-  createdCount: number;
-  existingCount: number;
-  reviewCount: number;
-}
-
 export function GameDetails({ id }: { id: string }) {
   const { result, reload } = useLoad(id, (signal) => api.game(id, signal));
   const [params] = useSearchParams();
@@ -178,7 +173,18 @@ function AnalysisPanel({
   const history = useLoad(id, (signal) => api.analyses(id, signal));
   const run = useAction();
   const list = history.result.status === 'ready' ? history.result.data : [];
-  const active = list.find((entry) => entry.id === selected) ?? list[0];
+  const entry = list.find((item) => item.id === selected) ?? list[0];
+  const [polled, setPolled] = useState<AnalysisSummary>();
+  const active = polled?.id === entry?.id && polled ? polled : entry;
+  const pollError = useOperationPolling(active?.id, active?.status, api.analysis, (result) => {
+    setPolled(result);
+    if (!pending(result.status)) history.reload();
+  });
+
+  function refreshHistory() {
+    setPolled(undefined);
+    history.reload();
+  }
 
   function analyze() {
     setStatus(undefined);
@@ -188,17 +194,30 @@ function AnalysisPanel({
         setSelected(result.id);
         setStatus({
           tone: 'success',
-          text: `${result.reused ? 'Existing analysis loaded.' : 'Analysis complete.'} ${result.mistakeCount} mistake candidates.`,
+          text: pending(result.status)
+            ? 'Analysis accepted.'
+            : result.status === 'COMPLETED'
+              ? 'Existing analysis loaded.'
+              : 'Existing analysis found.',
         });
-        history.reload();
+        refreshHistory();
       },
       (error) => {
         setStatus({
           tone: 'error',
           text: `${describeError(error)} Checking analysis history for the latest status.`,
         });
-        history.reload();
+        refreshHistory();
       },
+    );
+  }
+
+  function retry(id: string) {
+    setStatus(undefined);
+    run.run(
+      (signal) => api.retryAnalysis(id, signal),
+      refreshHistory,
+      (error) => setStatus({ tone: 'error', text: describeError(error) }),
     );
   }
 
@@ -222,14 +241,14 @@ function AnalysisPanel({
           <option value="black">Black</option>
         </select>
         <button className="button primary" disabled={run.busy} onClick={analyze}>
-          {run.busy ? 'Analyzing…' : 'Start analysis'}
+          {run.busy ? 'Submitting…' : 'Start analysis'}
         </button>
       </div>
-      {run.busy && <Loading>Stockfish is analyzing this game…</Loading>}
+      {run.busy && <Loading>Submitting analysis request…</Loading>}
       {status && <Notice tone={status.tone}>{status.text}</Notice>}
       <div className="section-heading analysis-history">
         <h3>Analysis history</h3>
-        <button className="text-button" type="button" onClick={history.reload} disabled={run.busy}>
+        <button className="text-button" type="button" onClick={refreshHistory} disabled={run.busy}>
           Refresh
         </button>
       </div>
@@ -244,7 +263,10 @@ function AnalysisPanel({
           <select
             id="analysis-history"
             value={active.id}
-            onChange={(event) => setSelected(event.target.value)}
+            onChange={(event) => {
+              setSelected(event.target.value);
+              setPolled(undefined);
+            }}
           >
             {list.map((entry) => (
               <option key={entry.id} value={entry.id}>
@@ -253,14 +275,21 @@ function AnalysisPanel({
               </option>
             ))}
           </select>
-          {active.status === 'RUNNING' && (
-            <Notice>This analysis is still running. Refresh its history to check again.</Notice>
-          )}
+          {pending(active.status) && <Notice>Analysis {active.status.toLowerCase()}.</Notice>}
+          {pollError && <Notice tone="error">{pollError} Retrying the status check.</Notice>}
           {active.status === 'FAILED' && (
             <Notice tone="error">
               Analysis failed
-              {active.failureCode ? ` (${active.failureCode.replaceAll('_', ' ')})` : ''}. You can
-              retry it.
+              {active.failureCode ? ` (${active.failureCode.replaceAll('_', ' ')})` : ''}.
+              {active.retryable && (
+                <button
+                  className="text-button"
+                  disabled={run.busy}
+                  onClick={() => retry(active.id)}
+                >
+                  Retry analysis
+                </button>
+              )}
             </Notice>
           )}
           {active.status === 'COMPLETED' && (
@@ -283,28 +312,35 @@ function CompletedAnalysis({
 }) {
   const details = useLoad(summary.id, (signal) => api.analysis(summary.id, signal));
   const action = useAction();
-  const [progress, setProgress] = useState<Generation>();
+  const history = useLoad(summary.id, (signal) => api.generations(summary.id, signal));
+  const [operation, setOperation] = useState<Generation>();
   const [error, setError] = useState('');
+  const progress =
+    operation ?? (history.result.status === 'ready' ? history.result.data[0] : undefined);
+  const pollError = useOperationPolling(
+    progress?.id,
+    progress?.status,
+    api.generation,
+    setOperation,
+  );
 
   function generate() {
-    if (action.busy) return;
     setError('');
-    setProgress(undefined);
     action.run(
-      async (signal) => {
-        const total = { createdCount: 0, existingCount: 0, reviewCount: 0 };
-        let afterPly = 0;
-        while (true) {
-          const page = await api.generate(summary.id, afterPly, signal);
-          total.createdCount += page.createdCount;
-          total.existingCount += page.existingCount;
-          total.reviewCount += page.reviewCount;
-          if (page.nextAfterPly === null) return total;
-          if (page.nextAfterPly <= afterPly) throw new Error('Exercise pagination did not advance');
-          afterPly = page.nextAfterPly;
-        }
+      (signal) => api.generate(summary.id, signal),
+      setOperation,
+      (failure) => {
+        setError(describeError(failure));
+        history.reload();
       },
-      setProgress,
+    );
+  }
+
+  function retry(operation: Generation) {
+    setError('');
+    action.run(
+      (signal) => api.retryGeneration(operation.id, signal),
+      () => setOperation({ ...operation, status: 'QUEUED', failureCode: null, retryable: false }),
       (failure) => setError(describeError(failure)),
     );
   }
@@ -347,19 +383,56 @@ function CompletedAnalysis({
           </ul>
         </>
       )}
-      {summary.mistakeCount > 0 && (
+      {summary.mistakeCount > 0 && !progress && history.result.status !== 'loading' && (
         <button className="button primary" disabled={action.busy || disabled} onClick={generate}>
-          {action.busy ? 'Generating…' : error ? 'Retry generation' : 'Generate exercises'}
+          {action.busy ? 'Submitting…' : 'Generate exercises'}
         </button>
       )}
-      {action.busy && <Loading>Creating exercises from the saved analysis…</Loading>}
+      {history.result.status === 'error' && !operation && (
+        <Notice tone="error">
+          {history.result.message}{' '}
+          <button className="text-button" onClick={history.reload}>
+            Refresh generation history
+          </button>
+        </Notice>
+      )}
       {error && <Notice tone="error">{error} Saved exercises are kept when you retry.</Notice>}
+      {pollError && <Notice tone="error">{pollError} Retrying the status check.</Notice>}
       {progress && (
-        <Notice tone="success">
+        <Notice
+          tone={
+            progress.status === 'COMPLETED'
+              ? 'success'
+              : progress.status === 'FAILED'
+                ? 'error'
+                : 'info'
+          }
+        >
+          <p>
+            Generation {progress.status.toLowerCase()}
+            {progress.failureCode ? ` (${progress.failureCode.replaceAll('_', ' ')})` : ''}.
+          </p>
+          {progress.totalCount > 0 && (
+            <p>
+              {progress.processedCount} of {progress.totalCount} candidates processed
+            </p>
+          )}
           <strong>
             {progress.createdCount} created · {progress.existingCount} existing ·{' '}
-            {progress.reviewCount} for review
+            {progress.reviewCount} for review · {progress.rejectedCount} rejected ·{' '}
+            {progress.failedCount} failed
           </strong>
+          {progress.status === 'FAILED' && progress.retryable && (
+            <p>
+              <button
+                className="text-button"
+                disabled={action.busy}
+                onClick={() => retry(progress)}
+              >
+                Retry generation
+              </button>
+            </p>
+          )}
           {progress.createdCount + progress.existingCount > 0 && (
             <p>
               <Link to="/training">Go to training →</Link>

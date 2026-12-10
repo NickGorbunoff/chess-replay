@@ -4,6 +4,8 @@ import { PuzzleError } from './puzzles.service.js';
 const errors: Record<PuzzleError['code'], [number, string]> = {
   analysis_not_found: [404, 'Analysis not found'],
   analysis_not_completed: [409, 'Analysis has not completed'],
+  generation_not_found: [404, 'Puzzle generation operation not found'],
+  retry_not_available: [409, 'Puzzle generation cannot be retried'],
   puzzle_not_found: [404, 'Puzzle not found'],
   review_only: [409, 'This exercise is for review'],
   analysis_capacity_reached: [429, 'All local analysis slots are in use'],
@@ -23,6 +25,6 @@ export async function respond<T>(operation: Promise<T>): Promise<T> {
   } catch (error) {
     if (!(error instanceof PuzzleError)) throw error;
     const [status, message] = errors[error.code];
-    throw new HttpException({ code: error.code, message, ...(error.progress && { progress: error.progress }) }, status);
+    throw new HttpException({ code: error.code, message }, status);
   }
 }

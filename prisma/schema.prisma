@@ -59,6 +59,7 @@ model Analysis {
   fingerprint     String
   status          AnalysisStatus
   engineVersion   String?
+  engineIdentity  String?
   contractVersion Int
   settings        Json
   positions       Int?
@@ -70,9 +71,70 @@ model Analysis {
   attemptId       String         @db.Uuid
   leaseUntil      DateTime       @db.Timestamptz(3)
   mistakes        Mistake[]
+  operations      BackgroundOperation[]
 
   @@unique([gameId, scope, fingerprint])
   @@index([gameId, createdAt, id])
+}
+
+enum OperationKind {
+  ANALYSIS
+  GENERATION
+}
+
+enum OperationStatus {
+  QUEUED
+  RUNNING
+  RETRYING
+  COMPLETED
+  FAILED
+}
+
+model BackgroundOperation {
+  id            String          @id @default(uuid()) @db.Uuid
+  analysisId    String          @db.Uuid
+  analysis      Analysis        @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  kind          OperationKind
+  status        OperationStatus @default(QUEUED)
+  revision      String
+  afterPly      Int             @default(0)
+  limit         Int             @default(0)
+  delivery      Int             @default(0)
+  attempts      Int             @default(0)
+  dispatchAt    DateTime        @default(now()) @db.Timestamptz(3)
+  owner         String?         @db.Uuid
+  leaseUntil    DateTime?       @db.Timestamptz(3)
+  createdAt     DateTime        @default(now()) @db.Timestamptz(3)
+  startedAt     DateTime?       @db.Timestamptz(3)
+  completedAt   DateTime?       @db.Timestamptz(3)
+  failureCode   String?
+  totalCount    Int             @default(0)
+  lastPly       Int             @default(0)
+  nextAfterPly  Int?
+  items         GenerationItem[]
+
+  @@unique([analysisId, kind, afterPly, limit])
+  @@index([status, dispatchAt])
+  @@index([status, leaseUntil])
+}
+
+enum GenerationOutcome {
+  CREATED
+  EXISTING
+  REJECTED
+  FAILED
+}
+
+model GenerationItem {
+  operationId String              @db.Uuid
+  operation   BackgroundOperation @relation(fields: [operationId], references: [id], onDelete: Cascade)
+  ply         Int
+  outcome     GenerationOutcome
+  puzzleId    String?             @db.Uuid
+  review      Boolean             @default(false)
+  reason      String?
+
+  @@id([operationId, ply])
 }
 
 model Mistake {

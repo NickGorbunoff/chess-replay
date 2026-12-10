@@ -1,7 +1,9 @@
 import 'reflect-metadata';
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, fork } from 'node:child_process';
+import { once } from 'node:events';
+import { createConnection, createServer } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
@@ -9,7 +11,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { NestFactory } from '@nestjs/core';
 import pg from 'pg';
 import { AnalyzerError, readSettings } from '../dist/analysis/analysis-contract.js';
-import { AnalysisRepository } from '../dist/analysis/analysis.repository.js';
+import { Queue } from 'bullmq';
+import { Redis } from 'ioredis';
+import { BackgroundWorker } from '../dist/background/background-worker.js';
+import { WorkerModule } from '../dist/background/worker.module.js';
+import { OperationsRepository } from '../dist/background/operations.repository.js';
+import { ResultsRepository } from '../dist/background/results.repository.js';
+import { jobId } from '../dist/background/job.js';
 import { PythonAnalyzer } from '../dist/analysis/python-analyzer.js';
 import { AppModule } from '../dist/app.module.js';
 import { DatabaseService } from '../dist/database/database.service.js';
@@ -17,7 +25,16 @@ import { GamesRepository } from '../dist/games/games.repository.js';
 import { PuzzlesRepository } from '../dist/puzzles/puzzles.repository.js';
 import { TrainingClock } from '../dist/training/training-clock.js';
 
-const { TEST_DATABASE_URL } = process.env;
+const { TEST_DATABASE_URL, TEST_REDIS_URL } = process.env;
+const redisUrl = URL.parse(TEST_REDIS_URL ?? '');
+if (!redisUrl || redisUrl.origin !== 'null' || redisUrl.protocol !== 'redis:' ||
+    redisUrl.host !== '127.0.0.1:56379' || redisUrl.search || redisUrl.hash) {
+  throw new Error('Set TEST_REDIS_URL to the dedicated Compose redis-test service; see .env.example');
+}
+process.env.REDIS_URL = redisUrl.href;
+process.env.QUEUE_PREFIX = 'chessreplay-test-' + randomUUID();
+process.env.JOB_RECONCILE_MS = '50';
+process.env.JOB_BACKOFF_MS = '150';
 if (!TEST_DATABASE_URL) {
   throw new Error('Set TEST_DATABASE_URL in .env or the shell; see .env.example');
 }
@@ -49,7 +66,9 @@ let repository;
 let client;
 let apiUrl;
 let analyzer;
-let analyses;
+let workerContext;
+let worker;
+let workerAnalyzer;
 
 function migrate(url) {
   execFileSync(process.execPath, ['node_modules/prisma/build/index.js', 'migrate', 'deploy'], {
@@ -84,12 +103,59 @@ before(async () => {
   repository = app.get(GamesRepository);
   client = app.get(DatabaseService).client;
   analyzer = app.get(PythonAnalyzer);
-  analyses = app.get(AnalysisRepository);
+  await startWorker();
+
 });
+
+async function makeWorker(overrides = {}) {
+  const values = Object.entries(overrides).map(([key, value]) => [key, process.env[key], value]);
+  let context;
+  try {
+    for (const [key, , value] of values) process.env[key] = value;
+    context = await NestFactory.createApplicationContext(WorkerModule, { logger: false, abortOnError: false });
+  } finally {
+    for (const [key, old] of values) {
+      if (old === undefined) delete process.env[key];
+      else process.env[key] = old;
+    }
+  }
+  return { context, instance: context.get(BackgroundWorker), analyzer: context.get(PythonAnalyzer) };
+}
+
+async function startWorker(overrides) {
+  const next = await makeWorker(overrides);
+  workerContext = next.context;
+  worker = next.instance;
+  workerAnalyzer = next.analyzer;
+  worker.start();
+}
+
+async function stopWorker() {
+  await worker?.stop();
+  await workerContext?.close();
+  worker = undefined;
+  workerContext = undefined;
+}
+
+async function withTestQueue(kind, fn) {
+  const connection = new Redis(redisUrl.href, { maxRetriesPerRequest: 0, connectTimeout: 1_000 });
+  const queue = new Queue(kind, { connection, prefix: process.env.QUEUE_PREFIX });
+  queue.on('error', () => { connection.disconnect(); });
+  try {
+    return await fn(queue);
+  } finally {
+    await queue.close();
+    connection.disconnect();
+  }
+}
 
 after(async () => {
   try {
     try {
+      await stopWorker();
+      for (const name of ['game-analysis', 'puzzle-generation']) {
+        await withTestQueue(name, (queue) => queue.obliterate({ force: true }));
+      }
       await app?.close();
     } finally {
       if (databaseCreated) await admin.query(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
@@ -504,13 +570,33 @@ test('rejects invalid input and returns 404 for a valid but unknown game ID', as
   assert.equal((await request(`/games/${randomUUID()}`, { status: 404 })).code, 'game_not_found');
 });
 
-function analyze(id, body, status = 200) {
-  return request(`/games/${id}/analyze`, {
-    status,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+function registerAnalysis(id, body, status = 202) {
+  return puzzlePost(`/games/${id}/analyze`, body, status);
+}
+
+async function until(probe, message, timeout = 8_000) {
+  const end = performance.now() + timeout;
+  do {
+    const result = await probe();
+    if (result) return result;
+    await delay(25);
+  } while (performance.now() < end);
+  assert.fail(message);
+}
+
+function terminal(path) {
+  return until(async () => {
+    const row = await request(path);
+    return ['COMPLETED', 'FAILED'].includes(row.status) && row;
+  }, `Operation did not finish: ${path}`);
+}
+
+async function analyze(id, body, status = 202) {
+  const accepted = await registerAnalysis(id, body, status);
+  if (status !== 202) return accepted;
+  assert.equal(accepted.statusUrl, `/analyses/${accepted.id}`);
+  const result = await terminal(accepted.statusUrl);
+  return { ...result, reused: accepted.reused, statusUrl: accepted.statusUrl };
 }
 
 function candidate(ply = 6) {
@@ -526,8 +612,8 @@ function candidate(ply = 6) {
 
 function mockAnalyzer(t, run = async () => ({ engineVersion: 'Stockfish fixture', positions: 3, mistakes: [candidate()] })) {
   const state = { engine: 'test-engine-v1' };
-  t.mock.method(analyzer, 'prepare', async () => ({ executable: '/stockfish', identity: state.engine }));
-  const call = t.mock.method(analyzer, 'run', run);
+  t.mock.method(workerAnalyzer, 'prepare', async () => ({ executable: '/stockfish', identity: state.engine }));
+  const call = t.mock.method(workerAnalyzer, 'run', run);
   return { state, call };
 }
 
@@ -544,8 +630,10 @@ test('persists analysis and candidates, returns history and details, and reuses 
   assert.equal(scope, 'black');
   assert.deepEqual(settings, readSettings({}));
 
-  const repeated = await analyze(stored.id, { scope: 'black', settings: { depth: 12, max_positions: 100 } });
-  assert.deepEqual(repeated, { ...started, reused: true });
+  const repeated = await registerAnalysis(stored.id, { scope: 'black', settings: { depth: 12, max_positions: 100 } }, 200);
+  assert.equal(repeated.id, started.id);
+  assert.equal(repeated.reused, true);
+  assert.equal(repeated.status, 'COMPLETED');
   assert.equal(call.mock.callCount(), 1);
   const history = await request(`/games/${stored.id}/analyses`);
   assert.equal(history.length, 1);
@@ -567,21 +655,20 @@ test('persists analysis and candidates, returns history and details, and reuses 
   assert.deepEqual(mistake, { ...candidate(), color: 'BLACK' });
 });
 
-test('different settings, sides, and engine identities produce separate analyses', async (t) => {
+test('different settings and sides produce separate analyses and keep engine metadata', async (t) => {
   const stored = await repository.insertIfAbsent(game('analysis-settings'));
-  const { state, call } = mockAnalyzer(t, async () => ({
-    engineVersion: 'Stockfish fixture', positions: 1, mistakes: [],
-  }));
+  const { state, call } = mockAnalyzer(t, async () => ({ engineVersion: 'Stockfish fixture', positions: 1, mistakes: [] }));
   const original = await analyze(stored.id, {});
   const newSettings = await analyze(stored.id, { settings: { depth: 13 } });
-  const newSide = await analyze(stored.id, { scope: 'black' });
   state.engine = 'test-engine-v2';
-  const newEngine = await analyze(stored.id, {});
-  assert.equal(new Set([original.id, newSettings.id, newSide.id, newEngine.id]).size, 4);
-  assert.equal(call.mock.callCount(), 4);
+  const newSide = await analyze(stored.id, { scope: 'black' });
+  assert.equal(new Set([original.id, newSettings.id, newSide.id]).size, 3);
+  assert.equal(original.engineIdentity, 'test-engine-v1');
+  assert.equal(newSide.engineIdentity, 'test-engine-v2');
+  assert.equal(call.mock.callCount(), 3);
 });
 
-test('reports RUNNING for equivalent work and limits independent processes without holding a transaction', { timeout: 5000 }, async (t) => {
+test('accepts equivalent work once and limits independent executions outside any transaction', async (t) => {
   const stored = await repository.insertIfAbsent(game('analysis-concurrent'));
   const other = await repository.insertIfAbsent(game('analysis-other'));
   const entered = Promise.withResolvers();
@@ -591,78 +678,102 @@ test('reports RUNNING for equivalent work and limits independent processes witho
     await release.promise;
     return { engineVersion: 'Stockfish fixture', positions: 0, mistakes: [] };
   });
-  const pending = analyze(stored.id, {});
+  const first = await registerAnalysis(stored.id, {});
+  let second;
   try {
-    await entered.promise;
+    await Promise.race([entered.promise, delay(4_000, undefined, { ref: false }).then(() => assert.fail('Worker did not start'))]);
     const history = await request(`/games/${stored.id}/analyses`);
     assert.equal(history[0].status, 'RUNNING');
-    const duplicate = await analyze(stored.id, {}, 409);
-    assert.equal(duplicate.code, 'analysis_running');
-    assert.equal(duplicate.analysisId, history[0].id);
-    assert.equal((await analyze(other.id, {}, 429)).code, 'analysis_capacity_reached');
-    assert.deepEqual(await request(`/games/${other.id}/analyses`), []);
+    const duplicate = await registerAnalysis(stored.id, {});
+    assert.equal(duplicate.id, first.id);
+    assert.equal(duplicate.reused, true);
+    second = await registerAnalysis(other.id, {});
+    assert.equal(second.status, 'QUEUED');
     assert.equal(call.mock.callCount(), 1);
+    assert.equal((await request('/health')).database, 'up');
   } finally {
     release.resolve();
-    await pending;
+    await terminal(first.statusUrl);
+    if (second) await terminal(second.statusUrl);
   }
+  assert.equal(call.mock.callCount(), 2);
 });
 
-test('the database grants a single claim and rejects results from replaced attempts', async () => {
+test('the database grants a single claim and rejects results from replaced attempts', async (t) => {
   const stored = await repository.insertIfAbsent(game('analysis-database-claim'));
-  const settings = readSettings({});
-  const claims = await Promise.all(Array.from({ length: 4 }, () =>
-    analyses.claim(stored.id, 'both', 'database-concurrency-fixture', settings, 90_000),
-  ));
-  const [winner, ...extra] = claims.filter((claim) => claim.kind === 'claimed');
-  assert.ok(winner);
-  assert.deepEqual(extra, []);
-  assert.ok(claims.filter((claim) => claim.kind === 'existing').every((claim) => claim.row.id === winner.id));
-
-  await client.analysis.update({ where: { id: winner.id }, data: { leaseUntil: new Date(0) } });
-  const retry = await analyses.claim(stored.id, 'both', 'database-concurrency-fixture', settings, 90_000);
-  assert.equal(retry.kind, 'claimed');
-  assert.equal(retry.id, winner.id);
-  assert.notEqual(retry.attemptId, winner.attemptId);
-  assert.equal(await analyses.fail(winner.id, winner.attemptId, 'stale_failure', 1), false);
-  assert.equal(await analyses.complete(winner.id, winner.attemptId, {
-    engineVersion: 'old fixture', positions: 0, mistakes: [],
-  }, 1), false);
-  assert.equal(await analyses.fail(retry.id, retry.attemptId, 'analyzer_failed', 2), true);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  mockAnalyzer(t, async () => {
+    entered.resolve();
+    await release.promise;
+    return { engineVersion: 'old fixture', positions: 0, mistakes: [] };
+  });
+  const operations = workerContext.get(OperationsRepository);
+  const started = await registerAnalysis(stored.id, {});
+  try {
+    await until(async () => (await request(started.statusUrl)).status === 'RUNNING', 'Worker did not claim job');
+    await entered.promise;
+    const former = await client.backgroundOperation.findFirstOrThrow({ where: { analysisId: started.id } });
+    const data = { version: 1, operationId: former.id, delivery: former.delivery };
+    const claims = await Promise.all(Array.from({ length: 4 }, () => operations.claim('ANALYSIS', data, 90_000)));
+    assert.ok(claims.every((claim) => claim === undefined));
+    assert.equal(await operations.fail(former, 'worker_interrupted', new Date(Date.now() + 60_000)), true);
+    const retry = await operations.claim('ANALYSIS', { ...data, delivery: former.delivery + 1 }, 90_000);
+    assert.ok(retry);
+    assert.notEqual(retry.owner, former.owner);
+    assert.equal(await operations.fail(former, 'database_error'), false);
+    const results = workerContext.get(ResultsRepository);
+    assert.equal(await results.completeAnalysis({ ...retry, owner: former.owner }, {
+      engineVersion: 'old fixture', positions: 0, mistakes: [],
+    }, 1, 'old'), false);
+    assert.equal(await results.completeAnalysis(retry, {
+      engineVersion: 'new fixture', positions: 0, mistakes: [],
+    }, 1, 'new'), true);
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await terminal(started.statusUrl)).engineVersion, 'new fixture');
 });
 
-test('persists sanitized failures and retries failed and stale rows with the same ID', async (t) => {
+test('persists sanitized terminal failures and retries temporary failures with the same ID', async (t) => {
   const stored = await repository.insertIfAbsent(game('analysis-retry'));
   let fail = true;
-  mockAnalyzer(t, async () => {
+  const { call } = mockAnalyzer(t, async () => {
     if (fail) throw new AnalyzerError('analyzer_timeout');
     return { engineVersion: 'Stockfish fixture', positions: 3, mistakes: [candidate()] };
   });
-  const failure = await analyze(stored.id, {}, 504);
-  assert.equal(failure.code, 'analyzer_timeout');
-  const failed = await request(`/analyses/${failure.analysisId}`);
+  const failed = await analyze(stored.id, {});
   assert.equal(failed.status, 'FAILED');
+  assert.equal(failed.attempts, 3);
   assert.equal(failed.failureCode, 'analyzer_timeout');
-  assert.equal(failed.mistakeCount, 0);
+  assert.equal(failed.retryable, true);
   assert.deepEqual(failed.mistakes, []);
-  assert.equal(failed.engineVersion, null);
-
-  await client.analysis.update({
-    where: { id: failure.analysisId }, data: { status: 'RUNNING', leaseUntil: new Date(0) },
-  });
   fail = false;
-  const recovered = await analyze(stored.id, {});
-  assert.equal(recovered.id, failure.analysisId);
-  assert.equal(recovered.reused, false);
-  const completed = await request(`/analyses/${recovered.id}`);
+  const recovery = await puzzlePost(`/analyses/${failed.id}/retry`, {}, 202);
+  const completed = await terminal(recovery.statusUrl);
+  assert.equal(completed.id, failed.id);
   assert.equal(completed.failureCode, null);
   assert.equal(completed.mistakeCount, 1);
+  assert.equal(call.mock.callCount(), 4);
+});
 
-  fail = true;
-  const secondFailure = await analyze(stored.id, { scope: 'black' }, 504);
-  fail = false;
-  const secondRetry = await analyze(stored.id, { scope: 'black' });
-  assert.equal(secondRetry.id, secondFailure.analysisId);
+test('does not retry invalid PGN and never executes a rolled-back registration', async (t) => {
+  const stored = await repository.insertIfAbsent(game('analysis-no-retry'));
+  const { call } = mockAnalyzer(t, async () => { throw new AnalyzerError('invalid_pgn', { cause: new Error('private data') }); });
+  await client.$executeRaw`ALTER TABLE "BackgroundOperation" ADD CONSTRAINT test_no_registration CHECK (false) NOT VALID`;
+  try {
+    assert.equal((await registerAnalysis(stored.id, {}, 503)).code, 'database_error');
+    assert.deepEqual(await request(`/games/${stored.id}/analyses`), []);
+    assert.equal(call.mock.callCount(), 0);
+  } finally {
+    await client.$executeRaw`ALTER TABLE "BackgroundOperation" DROP CONSTRAINT test_no_registration`;
+  }
+  const failed = await analyze(stored.id, {});
+  assert.equal(failed.failureCode, 'invalid_pgn');
+  assert.equal(failed.attempts, 1);
+  assert.equal(failed.retryable, false);
+  assert.doesNotMatch(JSON.stringify(failed), /private data|stack/);
+  assert.equal((await puzzlePost(`/analyses/${failed.id}/retry`, {}, 409)).code, 'retry_not_available');
 });
 
 test('rolls back results and all candidates if a candidate insert fails', async (t) => {
@@ -670,10 +781,9 @@ test('rolls back results and all candidates if a candidate insert fails', async 
   mockAnalyzer(t, async () => ({ engineVersion: 'Stockfish fixture', positions: 3, mistakes: [candidate(), candidate(7)] }));
   await client.$executeRaw`ALTER TABLE "Mistake" ADD CONSTRAINT test_reject_candidate CHECK ("ply" <> 7)`;
   try {
-    const error = await analyze(stored.id, {}, 503);
-    assert.equal(error.code, 'database_error');
-    assert.doesNotMatch(JSON.stringify(error), /constraint|SELECT|test_reject/);
-    const persisted = await request(`/analyses/${error.analysisId}`);
+    const persisted = await analyze(stored.id, {});
+    assert.equal(persisted.failureCode, 'database_error');
+    assert.doesNotMatch(JSON.stringify(persisted), /constraint|SELECT|test_reject/);
     assert.equal(persisted.status, 'FAILED');
     assert.equal(persisted.positions, null);
     assert.equal(persisted.engineVersion, null);
@@ -706,38 +816,19 @@ test('cascades deletion from game to analysis and its candidates', async (t) => 
   assert.equal(await client.mistake.count({ where: { analysisId: analysis.id } }), 0);
 });
 
-test('cancels a running analysis when the HTTP client disconnects', { timeout: 5000 }, async (t) => {
+test('committed jobs still finish after the HTTP client cancels its request', async (t) => {
   const stored = await repository.insertIfAbsent(game('analysis-disconnect'));
-  const entered = Promise.withResolvers();
-  const finished = Promise.withResolvers();
-  mockAnalyzer(t, async (_target, _pgn, _scope, _settings, signal) => {
-    signal.addEventListener('abort', finished.resolve, { once: true });
-    entered.resolve();
-    await finished.promise;
-    throw new AnalyzerError('analysis_cancelled');
+  const { call } = mockAnalyzer(t);
+  const controller = new AbortController();
+  const response = await httpFetch(new URL(`/games/${stored.id}/analyze`, apiUrl), {
+    method: 'POST', signal: controller.signal,
   });
-  const disconnect = new AbortController();
-  const response = httpFetch(new URL(`/games/${stored.id}/analyze`, apiUrl), {
-    method: 'POST', signal: disconnect.signal,
-  });
-  const aborted = assert.rejects(response, { name: 'AbortError' });
-  try {
-    await entered.promise;
-    disconnect.abort();
-    await aborted;
-    for (let attempt = 0; attempt < 50; attempt++) {
-      const [row] = await request(`/games/${stored.id}/analyses`);
-      if (row.status === 'FAILED') {
-        assert.equal(row.failureCode, 'analysis_cancelled');
-        return;
-      }
-      await delay(20);
-    }
-    assert.fail('Disconnected analysis did not become FAILED');
-  } finally {
-    disconnect.abort();
-    finished.resolve();
-  }
+  assert.equal(response.status, 202);
+  const statusUrl = response.headers.get('location');
+  controller.abort();
+  assert.ok(statusUrl);
+  assert.equal((await terminal(statusUrl)).status, 'COMPLETED');
+  assert.equal(call.mock.callCount(), 1);
 });
 
 test('real Python and Stockfish analysis through REST', { skip: process.env.RUN_REAL_ANALYZER !== '1' }, async () => {
@@ -954,8 +1045,11 @@ function puzzlePost(path, body = {}, status = 200) {
   return request(path, { status, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 
-function generatePuzzles(analysisId, body, status) {
-  return puzzlePost(`/analyses/${analysisId}/puzzles/generate`, body, status);
+async function generatePuzzles(analysisId, body, status = 202) {
+  const accepted = await puzzlePost(`/analyses/${analysisId}/puzzles/generate`, body, status);
+  if (status !== 202) return accepted;
+  assert.equal(accepted.statusUrl, `/puzzle-generations/${accepted.id}`);
+  return terminal(accepted.statusUrl);
 }
 
 const whitePuzzleCandidate = {
@@ -976,12 +1070,14 @@ async function puzzleAnalysis(t, key, mistakes = [assessment(candidate())]) {
   const stored = await repository.insertIfAbsent(game(key));
   mockAnalyzer(t, async () => ({ engineVersion: 'Stockfish fixture', positions: 4, mistakes }));
   const analysis = await analyze(stored.id, {});
+  t.mock.method(workerAnalyzer, 'puzzle', async () => ({ version: 1, legal: true }));
+  assert.equal(analysis.status, 'COMPLETED');
   return { stored, analysis };
 }
 
 test('creates exactly one exercise per candidate using saved results, including review', async (t) => {
   const { analysis } = await puzzleAnalysis(t, 'exercise-outcomes', [assessment(candidate()), assessment(whitePuzzleCandidate, [])]);
-  const validation = t.mock.method(analyzer, 'puzzle', async () => { throw new Error('Generation must not invoke Python'); });
+  const validation = t.mock.method(workerAnalyzer, 'puzzle', async () => ({ version: 1, legal: true }));
 
   const first = await generatePuzzles(analysis.id, { limit: 1 });
   assert.equal(first.createdCount, 1);
@@ -992,11 +1088,12 @@ test('creates exactly one exercise per candidate using saved results, including 
   assert.equal(second.reviewCount, 1);
   assert.equal(second.nextAfterPly, null);
   const repeated = await generatePuzzles(analysis.id);
-  assert.deepEqual(repeated, {
-    createdCount: 0, existingCount: 2, reviewCount: 1, rejectedCount: 0, rejections: [],
-    puzzleIds: [...first.puzzleIds, ...second.puzzleIds], nextAfterPly: null,
-  });
-  assert.equal(validation.mock.callCount(), 0);
+  assert.deepEqual(repeated.puzzleIds, [...first.puzzleIds, ...second.puzzleIds]);
+  assert.equal(repeated.createdCount, 0);
+  assert.equal(repeated.existingCount, 2);
+  assert.equal(repeated.processedCount, 2);
+  assert.equal(repeated.rejectedCount, 0);
+  assert.equal(validation.mock.callCount(), 2);
 
   const [id] = second.puzzleIds;
   assert.equal((await request(`/puzzles/${id}`)).mode, 'review');
@@ -1023,16 +1120,17 @@ test('rejects invalid puzzle inputs and rejects generation for missing or incomp
   assert.equal((await generatePuzzles(randomUUID(), {}, 404)).code, 'analysis_not_found');
   const stored = await repository.insertIfAbsent(game('puzzle-incomplete'));
   mockAnalyzer(t, async () => { throw new AnalyzerError('analyzer_failed'); });
-  const failed = await analyze(stored.id, {}, 502);
-  assert.equal((await generatePuzzles(failed.analysisId, {}, 409)).code, 'analysis_not_completed');
+  const failed = await analyze(stored.id, {});
+  assert.equal((await generatePuzzles(failed.id, {}, 409)).code, 'analysis_not_completed');
 });
 
 test('concurrent generation returns one exercise and cascades with the source game', async (t) => {
   const { stored, analysis } = await puzzleAnalysis(t, 'exercise-concurrent');
   const [a, b] = await Promise.all([generatePuzzles(analysis.id), generatePuzzles(analysis.id)]);
   assert.deepEqual(a.puzzleIds, b.puzzleIds);
-  assert.equal(a.createdCount + b.createdCount, 1);
-  assert.equal(a.existingCount + b.existingCount, 1);
+  assert.equal(a.id, b.id);
+  assert.equal(a.createdCount, 1);
+  assert.equal(a.existingCount, 0);
   assert.equal(await client.puzzle.count({ where: { mistake: { analysisId: analysis.id } } }), 1);
   await client.game.delete({ where: { id: stored.id } });
   assert.equal(await client.puzzle.findUnique({ where: { id: a.puzzleIds[0] } }), null);
@@ -1040,20 +1138,24 @@ test('concurrent generation returns one exercise and cascades with the source ga
 
 test('preserves partial generation progress on a database failure and retries safely', async (t) => {
   const { analysis } = await puzzleAnalysis(t, 'exercise-partial', [assessment(candidate()), assessment(whitePuzzleCandidate)]);
-  const repo = app.get(PuzzlesRepository);
+  const repo = workerContext.get(PuzzlesRepository);
   const materialize = repo.materialize.bind(repo);
-  const failed = t.mock.method(repo, 'materialize', async (mistake, answer) => {
+  const failed = t.mock.method(repo, 'materialize', async (tx, mistake, answer) => {
     if (mistake.color === 'WHITE') throw new Error('private connection string');
-    return materialize(mistake, answer);
+    return materialize(tx, mistake, answer);
   });
-  const response = await generatePuzzles(analysis.id, {}, 503);
-  assert.equal(response.code, 'database_error');
-  assert.equal(response.progress.createdCount, 1);
+  const response = await generatePuzzles(analysis.id, {});
+  assert.equal(response.status, 'FAILED');
+  assert.equal(response.failureCode, 'database_error');
+  assert.equal(response.processedCount, 1);
+  assert.equal(response.createdCount, 1);
   assert.doesNotMatch(JSON.stringify(response), /private connection string|stack/);
   failed.mock.restore();
-  const retried = await generatePuzzles(analysis.id);
-  assert.equal(retried.createdCount, 1);
-  assert.equal(retried.existingCount, 1);
+  await puzzlePost(`/puzzle-generations/${response.id}/retry`, {}, 202);
+  const retried = await terminal(`/puzzle-generations/${response.id}`);
+  assert.equal(retried.createdCount, 2);
+  assert.equal(retried.existingCount, 0);
+  assert.equal(retried.attempts, 1);
 });
 
 test('lists and filters exercise modes by game and the player to move without leaking solutions', async (t) => {
@@ -1300,4 +1402,240 @@ test('a failed review write rolls back its attempt; an unrated move does not cou
   assert.equal(progress.totalAttempts, 1);
   assert.equal(progress.incorrectAttempts, 0);
   assert.equal(progress.accuracy, null);
+});
+
+test('registers during a Redis outage and republishes safely when Redis returns', { timeout: 15_000 }, async (t) => {
+  await stopWorker();
+  const sockets = new Set();
+  let online = false;
+  const proxy = createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    socket.on('error', () => socket.destroy());
+    if (!online) {
+      socket.destroy();
+      return;
+    }
+    const upstream = createConnection({ host: '127.0.0.1', port: 56379 });
+    upstream.on('error', () => socket.destroy());
+    socket.on('close', () => upstream.destroy());
+    socket.pipe(upstream).pipe(socket);
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  try {
+    await startWorker({ REDIS_URL: `redis://127.0.0.1:${proxy.address().port}` });
+    const { call } = mockAnalyzer(t);
+    const stored = await repository.insertIfAbsent(game('redis-outage'));
+    const accepted = await registerAnalysis(stored.id, {});
+    assert.equal(accepted.status, 'QUEUED');
+    assert.equal((await request(accepted.statusUrl)).status, 'QUEUED');
+    assert.equal(call.mock.callCount(), 0);
+    const row = await client.backgroundOperation.findFirstOrThrow({ where: { analysisId: accepted.id } });
+
+    online = true;
+    assert.equal((await terminal(accepted.statusUrl)).mistakeCount, 1);
+    assert.equal(call.mock.callCount(), 1);
+    const second = await makeWorker();
+    t.mock.method(second.analyzer, 'prepare', async () => ({ executable: '/stockfish', identity: 'second-worker' }));
+    const secondAnalyzer = t.mock.method(second.analyzer, 'run', async () => ({
+      positions: 3, engineVersion: 'Stockfish fixture', mistakes: [candidate()],
+    }));
+    second.instance.start();
+    try {
+      await withTestQueue('game-analysis', async (queue) => {
+        const payload = { version: 1, operationId: row.id, delivery: row.delivery };
+        const options = { jobId: jobId(payload) };
+        await Promise.all([queue.add('execute', payload, options), queue.add('execute', payload, options)]);
+        assert.equal((await terminal(accepted.statusUrl)).mistakeCount, 1);
+        const job = await until(async () => {
+          const value = await queue.getJob(options.jobId);
+          return value && await value.getState() === 'completed' && value;
+        }, 'BullMQ did not acknowledge the operation');
+        await job.retry('completed');
+        await until(async () => (await job.getState()) === 'completed', 'Redis did not deliver the duplicate');
+        assert.equal(call.mock.callCount() + secondAnalyzer.mock.callCount(), 1);
+      });
+    } finally {
+      await second.instance.stop();
+      await second.context.close();
+    }
+  } finally {
+    await stopWorker();
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => proxy.close(resolve));
+    await startWorker();
+  }
+});
+
+function childWorker(mode) {
+  const child = fork(new URL('./fixtures/background-worker-process.js', import.meta.url), [mode], {
+    env: { ...process.env, ANALYZER_TIMEOUT_MS: '5000' },
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  const events = new Set();
+  child.on('message', (message) => events.add(message));
+  child.on('error', (error) => events.add(error));
+  return { child, events };
+}
+
+async function signalChild(child, signal) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  child.kill(signal);
+  const deadline = AbortSignal.timeout(6_000);
+  await Promise.race([
+    exited,
+    once(deadline, 'abort').then(() => {
+      child.kill('SIGKILL');
+      throw new Error(`Worker did not stop after ${signal}`);
+    }),
+  ]);
+}
+
+test('reclaims a crashed worker and fences redelivery after commit before acknowledgement', { timeout: 65_000 }, async (t) => {
+  await stopWorker();
+  const children = [];
+  try {
+    const stranded = await repository.insertIfAbsent(game('crashed-before-commit'));
+    const before = childWorker('before-commit');
+    children.push(before.child);
+    await until(() => before.events.has('ready'), 'Child worker did not start');
+    const accepted = await registerAnalysis(stranded.id, {});
+    await until(() => before.events.has('running'), 'Child worker did not claim job');
+    await signalChild(before.child, 'SIGKILL');
+    // Advance the persisted lease boundary without waiting for the production watchdog.
+    await client.backgroundOperation.updateMany({
+      where: { analysisId: accepted.id, status: 'RUNNING' }, data: { leaseUntil: new Date(0) },
+    });
+
+    const after = childWorker('after-commit');
+    children.push(after.child);
+    await until(() => after.events.has('ready'), 'Replacement worker did not start');
+    await until(() => after.events.has('committed'), 'Replacement worker did not commit');
+    assert.equal((await terminal(accepted.statusUrl)).attempts, 2);
+    const row = await client.backgroundOperation.findFirstOrThrow({ where: { analysisId: accepted.id } });
+    const delivery = jobId({ operationId: row.id, delivery: row.delivery });
+    await withTestQueue('game-analysis', async (queue) => {
+      const job = await queue.getJob(delivery);
+      assert.equal(await job.getState(), 'active');
+      await signalChild(after.child, 'SIGKILL');
+      await startWorker();
+      const { call } = mockAnalyzer(t);
+      await until(async () => (await job.getState()) === 'completed', 'Stalled delivery did not get acknowledged', 30_000);
+      assert.equal(call.mock.callCount(), 0);
+      assert.equal(await client.mistake.count({ where: { analysisId: accepted.id } }), 1);
+      assert.equal((await request(accepted.statusUrl)).attempts, 2);
+    });
+  } finally {
+    for (const child of children) await signalChild(child, 'SIGKILL');
+    if (!worker) await startWorker();
+  }
+});
+
+test('graceful worker shutdown drains one job and leaves the next queued', { timeout: 15_000 }, async (t) => {
+  await stopWorker();
+  const { child, events } = childWorker('drain');
+  try {
+    await until(() => events.has('ready'), 'Drain worker did not start');
+    const first = await repository.insertIfAbsent(game('graceful-active'));
+    const second = await repository.insertIfAbsent(game('graceful-pending'));
+    const active = await registerAnalysis(first.id, {});
+    await until(() => events.has('running'), 'Drain worker did not claim job');
+    const queued = await registerAnalysis(second.id, {});
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    await until(() => events.has('stopping'), 'Worker did not start shutting down');
+    child.send('finish');
+    const [exitCode] = await exited;
+    assert.equal(exitCode, 0);
+    assert.equal((await terminal(active.statusUrl)).status, 'COMPLETED');
+    assert.equal((await request(queued.statusUrl)).status, 'QUEUED');
+    await startWorker();
+    mockAnalyzer(t);
+    assert.equal((await terminal(queued.statusUrl)).status, 'COMPLETED');
+  } finally {
+    await signalChild(child, 'SIGKILL');
+    if (!worker) await startWorker();
+  }
+});
+
+test('automatically retries a transient worker error and counts deliberate chess rejections separately', async (t) => {
+  const saved = await repository.insertIfAbsent(game('retry-then-rejection'));
+  let executions = 0;
+  mockAnalyzer(t, async () => {
+    if (++executions === 1) throw new AnalyzerError('analyzer_unavailable');
+    return { engineVersion: 'Stockfish fixture', positions: 4, mistakes: [
+      assessment(candidate()), assessment(whitePuzzleCandidate),
+    ] };
+  });
+  const queued = await registerAnalysis(saved.id, {});
+  const retrying = await until(async () => {
+    const row = await request(queued.statusUrl);
+    return row.status === 'RETRYING' && row;
+  }, 'Transient failure was not observable');
+  assert.equal(retrying.attempts, 1);
+  assert.equal(retrying.failureCode, 'analyzer_unavailable');
+  assert.equal((await terminal(queued.statusUrl)).attempts, 2);
+  t.mock.method(workerAnalyzer, 'puzzle', async ({ move }) => ({ version: 1, legal: move === 'h5f7' }));
+  const generation = await generatePuzzles(queued.id, { all: true });
+  assert.equal(generation.status, 'COMPLETED');
+  assert.equal(generation.attempts, 1);
+  assert.equal(generation.totalCount, 2);
+  assert.equal(generation.processedCount, 2);
+  assert.equal(generation.createdCount, 1);
+  assert.equal(generation.rejectedCount, 1);
+  assert.equal(generation.failedCount, 0);
+  assert.deepEqual(generation.rejections, [{ ply: 6, reason: 'illegal_saved_answer' }]);
+});
+
+test('the total worker slot cap is shared by analysis and generation', async (t) => {
+  const { analysis } = await puzzleAnalysis(t, 'shared-slot-generation');
+  const stored = await repository.insertIfAbsent(game('shared-slot-analysis'));
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.mock.method(workerAnalyzer, 'run', async () => {
+    entered.resolve();
+    await release.promise;
+    return { engineVersion: 'Stockfish fixture', positions: 1, mistakes: [] };
+  });
+  const queued = await registerAnalysis(stored.id, {});
+  let generation;
+  try {
+    await until(async () => (await request(queued.statusUrl)).status === 'RUNNING', 'Analysis was not claimed');
+    await entered.promise;
+    generation = await puzzlePost(`/analyses/${analysis.id}/puzzles/generate`, { all: true }, 202);
+    await withTestQueue('puzzle-generation', async (queue) => {
+      const delivery = jobId({ operationId: generation.id, delivery: 0 });
+      await until(async () => (await queue.getJob(delivery))?.getState().then(state => state === 'active'),
+        'Generation never arrived at the worker');
+    });
+    assert.equal((await request(generation.statusUrl)).status, 'QUEUED');
+  } finally {
+    release.resolve();
+    await terminal(queued.statusUrl);
+    if (generation) assert.equal((await terminal(generation.statusUrl)).createdCount, 1);
+  }
+});
+
+test('enforces the worker deadline and aborts active work before marking it failed', async (t) => {
+  await stopWorker();
+  try {
+    await startWorker({ ANALYZER_TIMEOUT_MS: '100', JOB_MAX_ATTEMPTS: '1' });
+    let aborted = false;
+    mockAnalyzer(t, async (_target, _pgn, _scope, _settings, signal) => {
+      await once(signal, 'abort');
+      aborted = true;
+      throw new AnalyzerError('analysis_cancelled');
+    });
+    const stored = await repository.insertIfAbsent(game('execution-deadline'));
+    const result = await analyze(stored.id, {});
+    assert.equal(aborted, true);
+    assert.equal(result.status, 'FAILED');
+    assert.equal(result.failureCode, 'execution_timeout');
+    assert.equal(result.attempts, 1);
+  } finally {
+    await stopWorker();
+    await startWorker();
+  }
 });

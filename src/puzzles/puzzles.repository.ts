@@ -46,10 +46,6 @@ const viewable = { status: { in: ['READY', 'REVIEW'] } } satisfies Prisma.Puzzle
 export class PuzzlesRepository {
   constructor(private readonly database: DatabaseService) {}
 
-  analysisStatus(id: string) {
-    return this.database.client.analysis.findUnique({ where: { id }, select: { status: true } });
-  }
-
   candidates(analysisId: string, afterPly: number, limit: number) {
     return this.database.client.mistake.findMany({
       where: { analysisId, ply: { gt: afterPly } },
@@ -62,8 +58,12 @@ export class PuzzlesRepository {
     });
   }
 
-  async materialize(mistake: SourceMistake, answer?: TrainingLine) {
-    const [inserted] = await this.database.client.puzzle.createManyAndReturn({
+  countCandidates(analysisId: string, afterPly: number) {
+    return this.database.client.mistake.count({ where: { analysisId, ply: { gt: afterPly } } });
+  }
+
+  async materialize(tx: Prisma.TransactionClient, mistake: SourceMistake, answer?: TrainingLine) {
+    const [inserted] = await tx.puzzle.createManyAndReturn({
       data: {
         mistakeId: mistake.id, fingerprint: exerciseFingerprint, attemptId: randomUUID(),
         leaseUntil: new Date(), settings: { version: 1 }, initialFen: mistake.fen,
@@ -74,7 +74,7 @@ export class PuzzlesRepository {
       select: { id: true, status: true },
     });
     if (inserted) return { ...inserted, created: true };
-    const existing = await this.database.client.puzzle.findUniqueOrThrow({
+    const existing = await tx.puzzle.findUniqueOrThrow({
       where: exerciseIdentity(mistake.id), select: { id: true, status: true },
     });
     return { ...existing, created: false };

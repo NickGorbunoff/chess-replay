@@ -11,6 +11,8 @@ import {
   blackPuzzle,
   game,
   gameId,
+  generation,
+  generationId,
   otherGameId,
   pgn,
   promotionFen,
@@ -150,61 +152,95 @@ describe('Dashboard and games', () => {
     expect(fetcher.mock.calls.every(([path]) => !path.endsWith(gameId))).toBe(true);
   });
 
-  it('loads game details, replays PGN, handles a failed analysis and generates puzzles after retry', async () => {
-    let complete = false;
-    const run = deferred<Response>();
-    const { user } = start(`/games/${gameId}`, (url, init) => {
-      if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
-      if (url.pathname.endsWith('/analyses')) return complete ? [analysis] : [];
-      if (url.pathname.endsWith('/analyze')) {
-        expect(init?.body).toBe('{"scope":"white"}');
-        if (complete)
-          return {
-            id: analysisId,
-            status: 'COMPLETED',
-            durationMs: 2000,
-            mistakeCount: 1,
-            reused: false,
+  it(
+    'replays a game and tracks accepted analysis, failure, retry and generation',
+    { timeout: 12_000 },
+    async () => {
+      let status = 'QUEUED';
+      let submitted = false;
+      let generationStarted = false;
+      let retries = 0;
+      const { user } = start(`/games/${gameId}`, (url, init) => {
+        if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
+        if (url.pathname.endsWith('/analyses'))
+          return submitted
+            ? [
+                {
+                  ...analysis,
+                  status,
+                  failureCode: status === 'FAILED' ? 'analyzer_timeout' : null,
+                  retryable: status === 'FAILED',
+                },
+              ]
+            : [];
+        if (url.pathname.endsWith('/analyze')) {
+          expect(init?.body).toBe('{"scope":"white"}');
+          submitted = true;
+          return Response.json(
+            {
+              id: analysisId,
+              status,
+              durationMs: null,
+              mistakeCount: 0,
+              reused: false,
+              statusUrl: `/analyses/${analysisId}`,
+            },
+            { status: 202 },
+          );
+        }
+        if (url.pathname.endsWith('/retry')) {
+          retries++;
+          status = 'RETRYING';
+          return { id: analysisId, status: 'QUEUED', statusUrl: `/analyses/${analysisId}` };
+        }
+        if (url.pathname === `/api/analyses/${analysisId}`) {
+          const response = {
+            ...analysis,
+            status,
+            failureCode: status === 'FAILED' ? 'analyzer_timeout' : null,
+            retryable: status === 'FAILED',
           };
-        return run.promise;
-      }
-      if (url.pathname.endsWith('/generate')) {
-        const second = init?.body === '{"afterPly":7,"limit":10}';
-        return {
-          createdCount: 1,
-          existingCount: 0,
-          rejectedCount: 0,
-          reviewCount: second ? 1 : 0,
-          puzzleIds: [second ? blackPuzzle.id : puzzleId],
-          rejections: [],
-          nextAfterPly: second ? null : 7,
-        };
-      }
-      return analysis;
-    });
-    expect(screen.getByText('Loading game…')).toBeVisible();
-    expect(await screen.findByRole('heading', { name: 'hikaru vs opponent' })).toBeVisible();
-    await user.click(screen.getByRole('button', { name: 'Next move' }));
-    expect(screen.getByText('Move 1 · e4')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: 'Flip board' }));
-    expect(screen.getByRole('group', { name: 'Chessboard, black at bottom' })).toBeVisible();
-    await user.click(screen.getByRole('button', { name: 'Start analysis' }));
-    expect(screen.getByRole('button', { name: 'Analyzing…' })).toBeDisabled();
-    run.resolve(
-      Response.json(
-        { code: 'analyzer_timeout', message: 'Analysis exceeded its time limit' },
-        { status: 504 },
-      ),
-    );
-    expect(await screen.findByRole('alert')).toHaveTextContent('Checking analysis history');
-    complete = true;
-    await user.click(screen.getByRole('button', { name: 'Start analysis' }));
-    expect(await screen.findByText('Analysis complete. 1 mistake candidates.')).toBeVisible();
-    await user.click(await screen.findByRole('button', { name: /Move 4 · white/ }));
-    expect(screen.getByText('Move 3 · Nf6')).toBeVisible();
-    await user.click(screen.getByRole('button', { name: 'Generate exercises' }));
-    expect(await screen.findByText('2 created · 0 existing · 1 for review')).toBeVisible();
-  });
+          if (status === 'QUEUED') status = 'RUNNING';
+          else if (status === 'RUNNING') status = 'FAILED';
+          else if (status === 'RETRYING') status = 'COMPLETED';
+          return response;
+        }
+        if (url.pathname.endsWith('/puzzle-generations'))
+          return generationStarted ? [generation] : [];
+        if (url.pathname.endsWith('/generate')) {
+          expect(init?.body).toBe('{"all":true}');
+          generationStarted = true;
+          return { ...generation, status: 'RUNNING', processedCount: 1, createdCount: 1 };
+        }
+        expect(url.pathname).toBe(`/api/puzzle-generations/${generationId}`);
+        return generation;
+      });
+      expect(screen.getByText('Loading game…')).toBeVisible();
+      expect(await screen.findByRole('heading', { name: 'hikaru vs opponent' })).toBeVisible();
+      await user.click(screen.getByRole('button', { name: 'Next move' }));
+      expect(screen.getByText('Move 1 · e4')).toBeVisible();
+      await user.click(screen.getByRole('button', { name: 'Flip board' }));
+      expect(screen.getByRole('group', { name: 'Chessboard, black at bottom' })).toBeVisible();
+      await user.click(screen.getByRole('button', { name: 'Start analysis' }));
+      expect(await screen.findByText('Analysis queued.')).toBeVisible();
+      expect(await screen.findByText('Analysis running.', {}, { timeout: 4_000 })).toBeVisible();
+      await user.click(
+        await screen.findByRole('button', { name: 'Retry analysis' }, { timeout: 4_000 }),
+      );
+      expect(await screen.findByText('Analysis retrying.')).toBeVisible();
+      expect(retries).toBe(1);
+      await user.click(
+        await screen.findByRole('button', { name: /Move 4 · white/ }, { timeout: 4_000 }),
+      );
+      expect(screen.getByText('Move 3 · Nf6')).toBeVisible();
+      await user.click(await screen.findByRole('button', { name: 'Generate exercises' }));
+      expect(await screen.findByText('1 of 2 candidates processed')).toBeVisible();
+      expect(
+        await screen.findByText('2 of 2 candidates processed', {}, { timeout: 4_000 }),
+      ).toBeVisible();
+      expect(screen.getByText(/2 created · 0 existing · 1 for review/)).toBeVisible();
+    },
+  );
 });
 
 describe('Training', () => {
@@ -572,3 +608,41 @@ it('recovers the same learner on reload, and changing the username selects a dif
   expect(new Set(browserIds).size).toBe(1);
   expect(calls).toEqual([trainingLearner.id, trainingLearner.id, secondId]);
 });
+
+it(
+  'resumes a pending operation on reload and cancels polling without marking it failed',
+  { timeout: 12_000 },
+  async () => {
+    const slow = deferred<object>();
+    let polls = 0;
+    let pollingSignal: AbortSignal | undefined;
+    const handler = (url: URL, init?: RequestInit) => {
+      if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
+      if (url.pathname.endsWith('/analyses')) return [{ ...analysis, status: 'RUNNING' }];
+      if (url.pathname.endsWith(analysisId)) {
+        polls++;
+        pollingSignal = init?.signal ?? undefined;
+        if (polls === 1)
+          return Response.json(
+            { code: 'unavailable', message: 'Temporary outage' },
+            { status: 503 },
+          );
+        return slow.promise;
+      }
+      throw new Error(`Unexpected endpoint ${url.pathname}`);
+    };
+    const page = start(`/games/${gameId}`, handler);
+    expect(await screen.findByText('Analysis running.')).toBeVisible();
+    expect(
+      await screen.findByText(/Temporary outage.*Retrying/, {}, { timeout: 4_000 }),
+    ).toBeVisible();
+    await waitFor(() => expect(polls).toBe(2), { timeout: 4_000 });
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    expect(polls).toBe(2);
+    page.unmount();
+    expect(pollingSignal?.aborted).toBe(true);
+    slow.resolve(analysis);
+    start(`/games/${gameId}`, handler);
+    expect(await screen.findByText('Analysis running.')).toBeVisible();
+  },
+);
