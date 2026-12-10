@@ -36,6 +36,15 @@ jobs:
   checks:
     runs-on: ubuntu-24.04
     services:
+      redis:
+        image: redis:8.10.3-alpine
+        ports:
+          - '56379:6379'
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
       postgres:
         image: postgres:18
         env:
@@ -52,6 +61,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://chessreplay_test:chessreplay_test@127.0.0.1:55432/postgres
       TEST_DATABASE_URL: postgresql://chessreplay_test:chessreplay_test@127.0.0.1:55432/chessreplay_test_admin
+      TEST_REDIS_URL: redis://127.0.0.1:56379
 
     steps:
       - uses: actions/checkout@v7
@@ -105,7 +115,7 @@ jobs:
           .venv/bin/pytest -m 'not integration'
           .venv/bin/pytest -m integration
 
-      - name: Run PostgreSQL integration tests and require the real analyzer smoke
+      - name: Run PostgreSQL and Redis integration tests and require the real worker smoke
         # npm test already built the app. Use the service above instead of starting Compose.
         shell: bash
         env:

@@ -7,7 +7,7 @@ ChessReplay is a backend-first project for turning mistakes from completed Chess
 Install Node.js 24 LTS and Docker with Compose. If you use nvm, run `nvm install` and `nvm use` in the project directory.
 
 ```sh
-cp .env.example .env
+test -f .env || cp .env.example .env
 npm ci
 docker compose up -d --wait
 npx prisma migrate deploy
@@ -43,23 +43,24 @@ npm test
 
 `npm test` generates the Prisma client, compiles TypeScript, and runs the health tests and mocked Chess.com client tests. Run `npm run test:integration` for repository and REST API tests against PostgreSQL. Those API tests replace Chess.com HTTP responses with fixtures.
 
-### PostgreSQL integration tests
+### PostgreSQL and Redis integration tests
 
 ```sh
 npm ci
 npm run test:integration
 ```
 
-The npm command starts the dedicated `postgres-test` Compose service, waits for it to be ready, builds the app, and runs the tests. The service uses temporary storage on a separate PostgreSQL instance. It can run alongside the app database or on its own.
+The npm command starts the dedicated `postgres-test` and `redis-test` Compose services, waits for readiness, builds the API and worker, and runs the tests. These services can run alongside local development.
 
 - `TEST_DATABASE_URL` is required. Copy its value from `.env.example` into your existing `.env` or export it in your shell before running the command. The Compose maintenance connection is `postgresql://chessreplay_test:chessreplay_test@127.0.0.1:55432/chessreplay_test_admin`. A shell value takes precedence over `.env`.
 - Before connecting, the tests require the test host and port, test role, and maintenance database shown above. Each run creates a uniquely named `chessreplay_test_<id>` database on that instance, points Prisma migrations and the Nest test app at it, and drops only that database on teardown.
+- Set `TEST_REDIS_URL=redis://127.0.0.1:56379`. Tests use a unique queue prefix and remove only those queues at teardown.
 - `DATABASE_URL` remains the app's connection setting. The test process replaces it with the temporary database URL before running migrations or initializing Nest.
 
 To stop only the test service:
 
 ```sh
-docker compose stop postgres-test
+docker compose stop postgres-test redis-test
 ```
 
 ## Game persistence
@@ -271,86 +272,190 @@ Searching every position can be CPU-intensive. A position needs one or two searc
 
 Time-limited searches can reach different depths on different hardware. Engine version, hash reuse, and search limits can change candidates. The analyzer accepts standard-chess main lines, including a valid starting FEN, and skips PGN comments and side variations for analysis. It uses a heuristic for significant score changes and does not validate candidate suitability as a puzzle.
 
-## Analysis REST API
+## Background processing
 
-Install Python 3.14 and Stockfish and install the analyzer into `analysis/.venv` as shown above. The API uses that environment directly on macOS and Linux. Set environment overrides in `.env` when needed. Startup and the game API can run without the analyzer installed.
+The Nest HTTP API validates and registers analysis and generation requests in
+PostgreSQL. A separate Nest application context runs BullMQ and has no HTTP
+listener. Imports, game reads, and training stay available while the worker is
+busy. The API can accept requests while Redis or all workers are offline.
 
-| Environment variable | Default | Purpose |
-| --- | --- | --- |
-| `ANALYZER_DIRECTORY` | `analysis` | Analyzer working directory |
-| `ANALYZER_PYTHON` | `<ANALYZER_DIRECTORY>/.venv/bin/python` | Python executable with the analyzer and its dependencies installed |
-| `STOCKFISH_PATH` | `stockfish` | Executable path or name on `PATH` |
-| `ANALYZER_REVISION` | `0.1.0` | Bump when analyzer logic or its dependencies change |
-| `ANALYZER_TIMEOUT_MS` | 90000 | Overall subprocess timeout in milliseconds, maximum 900000 |
-| `ANALYZER_CONCURRENCY` | 1 | Active analysis slots per Node.js instance, maximum 16 |
-| `ANALYZER_STDOUT_BYTES` | 1048576 | Maximum standard output bytes, up to 16777216 |
-| `ANALYZER_STDERR_BYTES` | 65536 | Maximum diagnostic bytes, up to 1048576 |
+### Local workers and Redis
 
-`ANALYZER_DIRECTORY` and `ANALYZER_PYTHON` are optional. Their default and relative override paths resolve from the project root regardless of the launch directory. Setting only `ANALYZER_DIRECTORY` also changes the default Python path to that directory's `.venv/bin/python`. The adapter starts Python without a shell and sends PGN and settings as version 2 JSON through stdin. Version 2 includes saved training assessments. On timeout, disconnect, or shutdown it signals the POSIX process group containing Python and Stockfish. A missing group is harmless. An unexpected signal error fails the analysis. Diagnostics are drained within the byte budget and omitted from API responses and saved results.
-
-### Endpoints
-
-- `POST /games/:id/analyze` takes an optional JSON body. `scope` is `both` (default), `white`, or `black`. `settings` accepts the same keys and defaults as the CLI. The request waits for the analysis to finish or hit its timeout. Equivalent completed results return 200 with `reused: true`.
-- `GET /games/:id/analyses` returns the game's analysis summaries newest first. Each summary has status, settings, engine and contract versions, analyzed positions, duration, timestamps, failure code, and mistake count.
-- `GET /analyses/:id` returns a summary and its mistake candidates sorted by ply. Candidate evaluations retain their centipawn or mate representation. The same settings apply to all candidates in the analysis.
-
-The IDs in these routes are UUIDs. Scope and color values in responses use uppercase. The completion response is:
-
-```json
-{"id":"32f8ff65-5173-46f2-aa86-a3fb55f62e5d","status":"COMPLETED","durationMs":680,"mistakeCount":1,"reused":false}
-```
-
-| HTTP | Code | Meaning |
-| --- | --- | --- |
-| 400 | `invalid_input` | Invalid UUID, scope, or settings |
-| 404 | `game_not_found`, `analysis_not_found` | The requested resource does not exist |
-| 409 | `analysis_running` | An equivalent analysis is running, with its ID in `analysisId` |
-| 422 | `invalid_pgn` | The analyzer rejected the stored PGN |
-| 429 | `analysis_capacity_reached` | This instance has no free analysis slots |
-| 502 | `analyzer_failed`, `invalid_analyzer_output`, `analyzer_output_limit` | The subprocess failed or returned unusable output |
-| 503 | `analyzer_unavailable`, `database_error`, `analysis_cancelled` | A local dependency failed or analysis was cancelled |
-| 504 | `analyzer_timeout` | The overall or engine-operation timeout expired |
-
-### Lifecycle and concurrency
-
-PostgreSQL uniquely identifies a run by game, scope, and a fingerprint of normalized settings, contract version, analyzer revision, and the SHA-256 of the resolved Stockfish executable. The hash is cached in memory until file metadata changes. The actual engine name and version are read from UCI. Bump `ANALYZER_REVISION` on analyzer upgrades, including changes to custom engine wrappers that do not replace the wrapper file itself.
-
-A request claims a `RUNNING` row before invoking Python. The process runs outside a database transaction. A successful result becomes `COMPLETED` in the same transaction that inserts all candidates. A failure becomes `FAILED` with a public failure code. If this update cannot reach PostgreSQL, the lease still allows recovery. A retry of an equivalent failed or expired run reuses its ID with a new attempt token. Only that token can complete or fail the row. The expiry is the subprocess timeout plus 30 seconds from the claim. An expired row stays visible as `RUNNING` until a POST reclaims it. Retries replace the previous attempt's status and failure details.
-
-The in-memory concurrency cap applies to one application instance, while unique claims apply across instances sharing PostgreSQL. There is no queue. The API has no authentication and is intended for local use. An application crash may leave an external process running until the original process group terminates. The lease fences stale writes even in that case. Deleting a game cascades to its analyses and their candidates. History currently returns all equivalent identities for a game, without pagination or per-attempt history.
-
-Nest sends a cancellation command over a separate pipe on timeout, client disconnect, shutdown, or
-an output limit. Python asks an active Stockfish process to quit via UCI and confirms cancellation
-after the engine exits. Nest gives Python up to one second for cleanup, then terminates the
-process group if it is still running. This fallback uses Linux/macOS process groups. The standalone
-CLI still accepts its original input and writes versioned JSON to stdout.
-
-### Manual verification
-
-From the repository root, finish the environment setup above, then apply migrations and start the API:
+Install [Python and Stockfish](#install-python-and-stockfish), then run these
+commands from the project root:
 
 ```sh
+test -f .env || cp .env.example .env
+npm ci
+docker compose up -d --wait postgres redis
 npx prisma migrate deploy
 npm run build
 npm start
 ```
 
-In a separate shell:
+In a separate terminal:
 
 ```sh
-imported=$(curl --fail-with-body --silent --show-error \
-  --json '{"username":"Hikaru","limit":1}' http://127.0.0.1:3000/games/import)
-game_id=$(printf '%s' "$imported" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).gameIds[0]')
-result=$(curl --fail-with-body --silent --show-error \
-  --json '{"scope":"black","settings":{"depth":10,"max_positions":16}}' \
-  "http://127.0.0.1:3000/games/$game_id/analyze")
-printf '%s\n' "$result"
-analysis_id=$(printf '%s' "$result" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).id')
-curl --fail-with-body "http://127.0.0.1:3000/games/$game_id/analyses"
-curl --fail-with-body "http://127.0.0.1:3000/analyses/$analysis_id"
+npm run start:worker
 ```
 
-`npm test` exercises the adapter with a subprocess fixture. `npm run test:integration` uses real PostgreSQL and mocked analyzer results. Use `RUN_REAL_ANALYZER=1 npm run test:integration` after installing the analyzer to also run the REST smoke test with real Python and Stockfish. Run `pytest` from the activated Python environment for both the standalone unit and real-engine tests.
+For development, use `npm run dev` for the API, wait for the initial build, and
+run `npm run dev:worker` in another terminal. Both watch the compiled app
+produced by the API's TypeScript watcher. Start the frontend separately with
+`npm --prefix frontend run dev`. Use Ctrl+C to stop the worker and API.
+`docker compose stop postgres redis` stops the services and preserves the
+`postgres-data` and `redis-data` named volumes.
+
+The Compose Redis port is loopback-only. Redis 8 uses append-only persistence
+with a one-second fsync interval and `noeviction`. A crash can lose recent Redis
+writes and Redis can become unavailable if it runs out of memory or disk space.
+PostgreSQL retains authoritative operations, analysis, puzzles, and training
+data. Use a distinct queue prefix for each database sharing Redis.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Worker connection. Use a secret environment value for a password or TLS URL. |
+| `QUEUE_PREFIX` | `chessreplay` | BullMQ namespace shared by workers using the same database. |
+| `ANALYSIS_WORKER_CONCURRENCY` | 1 | BullMQ analysis processors per worker process, up to 16. |
+| `GENERATION_WORKER_CONCURRENCY` | 1 | BullMQ generation processors per worker process, up to 16. |
+| `ANALYZER_CONCURRENCY` | 1 | Combined execution slots across both queues within one worker, up to 16. The API has its own cap for synchronous move checks. |
+| `JOB_MAX_ATTEMPTS` | 3 | Operation attempt budget, up to 10. |
+| `JOB_BACKOFF_MS` | 2000 | Initial exponential retry delay, capped at five minutes with up to 20% jitter. |
+| `JOB_RECONCILE_MS` | 1000 | Delay between bounded dispatch and lease-recovery passes. |
+| `GENERATION_TIMEOUT_MS` | 60000 | Wall-clock limit for one generation attempt. |
+| `WORKER_SHUTDOWN_MS` | 15000 | Time to drain before signalling active analyzer processes. |
+| `ANALYZER_DIRECTORY` | `analysis` | Analyzer working directory relative to the project root. |
+| `ANALYZER_PYTHON` | `<ANALYZER_DIRECTORY>/.venv/bin/python` | Python executable with the analyzer installed. |
+| `STOCKFISH_PATH` | `stockfish` | Worker executable path or name on `PATH`. |
+| `ANALYZER_REVISION` | `0.1.0` | Shared API/worker version. Bump when analyzer logic, dependencies, or the engine binary changes. |
+| `ANALYZER_TIMEOUT_MS` | 90000 | Wall-clock limit for one analysis attempt. |
+| `ANALYZER_STDOUT_BYTES` | 1048576 | Maximum analyzer standard output bytes. |
+| `ANALYZER_STDERR_BYTES` | 65536 | Maximum analyzer diagnostic bytes. |
+| `VITE_JOB_POLL_MS` | 1000 | Frontend status polling interval, 250–30000 ms. |
+
+The default worker can run one analyzer at a time even with both queues busy.
+More worker processes multiply capacity. Each active analysis uses the requested
+Stockfish threads and hash table size, plus engine and Python overhead. The
+existing request bounds allow up to 16 threads and 1024 MiB of hash per analysis.
+Default settings use one thread and 16 MiB. Deploy identical revision, engine,
+limits and retry configuration across workers sharing a queue. Start with one
+worker and tune from measured CPU and memory. There is no cluster-wide limiter.
+
+### Delivery and recovery
+
+Both queues use the BullMQ job name `execute` with
+`{"version":1,"operationId":"<uuid>","delivery":0}`. The queues are
+`game-analysis` and `puzzle-generation`. Each transport ID is
+`<operationId>-<delivery>`. PGN, settings, and results stay in PostgreSQL.
+Redis retains up to 1,000 completed and 1,000 failed entries per queue, with age
+limits of one hour and one day respectively. Cleanup runs when jobs finish.
+
+The request commits the Analysis and BackgroundOperation together. Generation
+registers one operation per analysis and generation settings. Pending
+operations double as durable dispatch records. Each worker reconciles batches
+of up to 25 pending and 25 expired operations at startup and periodically.
+Publishing runs outside database transactions. A successful offer postpones
+the next offer for at least 10 seconds. A missing or terminal transport job may
+be offered again while PostgreSQL still requires it. This handles Redis data
+loss and crashes between publishing and the next database update. Multiple
+reconcilers use the same job ID and PostgreSQL arbitrates execution.
+Analysis uses the operation lifecycle in the REST API and keeps the existing
+`Analysis` row for result and puzzle eligibility. Deleting a game cascades to its
+analysis, its operations and candidate progress in PostgreSQL.
+
+| From | To | Trigger |
+| --- | --- | --- |
+| New | `QUEUED` | Durable request registration |
+| `QUEUED`, `RETRYING` | `RUNNING` | Current delivery acquires the operation in PostgreSQL |
+| `RUNNING` | `COMPLETED` | Fenced result commit |
+| `RUNNING` | `RETRYING` | Recoverable error or expired lease, with attempts remaining |
+| `RUNNING` | `FAILED` | Permanent error or exhausted attempts |
+| `FAILED` | `QUEUED` | Explicit retry of an eligible failure, with a new attempt budget |
+
+BullMQ handles transport and stalled redelivery. PostgreSQL owns retry budgets
+and schedules exponential backoff so the policy survives Redis loss. Temporary
+database, subprocess startup, execution timeout, and interrupted worker
+failures may retry. Invalid PGN, invalid configuration, unsupported output and
+size-limit failures are terminal. An invalid transport message is discarded
+before claiming an operation. When connectivity prevents a claim, the attempt
+budget is untouched and reconciliation resumes upon recovery.
+
+Delivery is at least once. A duplicate delivery may arrive after a committed
+result or while a lease is owned. PostgreSQL grants a fresh owner token and a
+lease lasting the execution timeout plus 15 seconds. The owner and current
+lease are checked before result writes. Expired operations transition to retry
+or terminal failure with a new delivery number. An analysis result and its
+mistakes commit together. For generation, each puzzle and its progress record
+commit together, and retry resumes at the last committed half-move. Duplicate
+execution can occur after lease expiry, but stale owners cannot commit and
+unique constraints prevent duplicate persisted effects.
+
+The worker starts no new work on shutdown. It drains running work for up to the
+configured period, then aborts active subprocesses before closing connections.
+The existing Node/Python stdin/stdout protocol and cancellation pipe are used.
+If Python cannot exit promptly, the analyzer sends a POSIX process-group kill
+after the cleanup grace period. After SIGKILL, leases and BullMQ stalled checks
+allow a replacement worker to recover affected work. Redis and PostgreSQL
+connections reconnect after a temporary outage. If downtime outlasts the
+execution lease, a replacement attempt may rerun the analysis.
+
+Worker logs include queue, job and operation IDs, source IDs, attempt, duration,
+and sanitized failure codes. Counts for waiting, active, delayed, completed
+and failed jobs are logged approximately once a minute when Redis is available.
+PostgreSQL statuses drive the UI. Analysis reports lifecycle only because the
+analyzer returns one final JSON result.
+
+### Analysis REST API
+
+- `POST /games/:id/analyze` takes an optional body with `scope` (`both`, `white`,
+  or `black`) and `settings` using the existing analyzer contract. It returns 202
+  for a newly registered or pending analysis, with a `Location` header and
+  `statusUrl`. Equivalent pending requests share the same analysis ID. An
+  already completed or failed analysis returns 200 with its current status
+  and `reused: true`. A failed response here describes stored state.
+- `GET /games/:id/analyses` returns the game's analysis summaries newest first.
+  `GET /analyses/:id` also returns mistake candidates sorted by ply. Both expose
+  status, attempts, timestamps, settings, engine metadata, duration, mistake
+  count, and sanitized failure information.
+- `POST /analyses/:id/retry` returns 202 for a retryable failed operation.
+  Active, completed, and permanent failures return 409. Invalid input returns
+  400, missing resources return 404, and failed database registration returns 503.
+
+```json
+{"id":"32f8ff65-5173-46f2-aa86-a3fb55f62e5d","status":"QUEUED","durationMs":null,"mistakeCount":0,"reused":false,"statusUrl":"/analyses/32f8ff65-5173-46f2-aa86-a3fb55f62e5d"}
+```
+
+New analysis identity includes the game, side, normalized settings, contract,
+and configured analyzer revision. The worker stores the actual binary SHA-256
+and UCI engine name when it completes. The API can register work without the
+engine installed, so deployments must bump `ANALYZER_REVISION` on engine changes.
+With the default revision, equivalent legacy completed analyses remain
+reusable by settings and scope. The migration preserves those results and
+marks pre-queue running analyses interrupted. Submit those requests again to
+register a new analysis. Analysis history has no per-attempt audit log or
+pagination.
+
+### Manual verification
+
+Start PostgreSQL, Redis, the API, and worker as shown above. In another terminal:
+
+```sh
+base=http://127.0.0.1:3000
+imported=$(curl -fsS --json '{"username":"Hikaru","limit":1}' "$base/games/import")
+game_id=$(node -pe 'JSON.parse(process.argv[1]).gameIds[0]' "$imported")
+analysis=$(curl -fsS --json '{"scope":"white","settings":{"depth":10,"max_positions":16}}' "$base/games/$game_id/analyze")
+analysis_url=$(node -pe 'JSON.parse(process.argv[1]).statusUrl' "$analysis")
+curl -fsS "$base$analysis_url"
+curl -fsS "$base/games/$game_id/analyses"
+```
+
+Repeat the status GET until `COMPLETED`. If it stays `QUEUED`, check
+`docker compose ps postgres redis` and the worker logs. To verify an outage in
+local development, stop Redis with `docker compose stop redis`, register an
+analysis with different settings, and confirm its queued status. Start Redis
+again with `docker compose up -d --wait redis`. The same URL will show the
+operation after dispatch. To check worker recovery, stop only the worker and
+restart `npm run start:worker`. Leave PostgreSQL and Redis running.
 
 ### Reproduce the CI checks locally
 
@@ -377,7 +482,8 @@ export STOCKFISH_PATH="${STOCKFISH_PATH:-$(command -v stockfish)}"
   .venv/bin/pytest -m integration
 )
 
-docker compose up -d --wait postgres-test
+docker compose up -d --wait postgres-test redis-test
+export TEST_REDIS_URL=redis://127.0.0.1:56379
 export TEST_DATABASE_URL=postgresql://chessreplay_test:chessreplay_test@127.0.0.1:55432/chessreplay_test_admin
 export RUN_REAL_ANALYZER=1 ANALYZER_DIRECTORY="$PWD/analysis" ANALYZER_PYTHON="$PWD/analysis/.venv/bin/python"
 report=$(mktemp)
@@ -385,7 +491,7 @@ node --test --test-reporter=tap test/games.integration.test.js | tee "$report"
 grep -Eq '^ok [0-9]+ - real Python and Stockfish analysis through REST$' "$report"
 ```
 
-The PostgreSQL run verifies a clean migration, a populated upgrade, rollback on historical duplicates, and the real REST analyzer. The last check requires the named smoke test to pass. Skipping it fails the CI step.
+The integration run verifies clean migrations, dispatch after a Redis outage, competing workers, retries, stalled deliveries, graceful shutdown, and the real REST worker. The last check requires the named smoke test to pass. Skipping it fails the CI step.
 
 ## Training exercises
 
@@ -402,22 +508,29 @@ loss is evaluated separately from centipawns. Several verified strong moves can 
 Each mistake keeps the comparison and its accepted UCI moves. If there are no confident answers,
 its exercise is a review with the saved lines or the original analysis as a fallback.
 
-Generation reads the saved analysis. It creates one exercise per stored mistake without invoking
-Python or Stockfish. PostgreSQL enforces a unique identity for the exercise and concurrent
-requests reuse the same row. The UI follows all generation pages automatically. Historical
-version 1 analyses generate review exercises. Run a fresh analysis to obtain graded exercises
-with multiple answers. Older puzzle rows remain in the database and keep their detail links.
-The training queue lists exercises generated with the current policy.
+Puzzle generation reads saved assessments and uses the existing python-chess
+legality check for accepted moves. It does not run Stockfish another time.
+Ambiguous and legacy positions remain review exercises. If the checker rejects
+a saved answer as illegal, that position is recorded as rejected. An invalid
+saved assessment is counted separately as a failed candidate. A temporary
+database or process failure stops the attempt and retries the remaining work.
+Committed exercises and counts remain available in the meantime.
 
 ### Endpoints
 
-- `POST /analyses/:id/puzzles/generate` requires a completed analysis. The optional JSON body
-  accepts `limit` (1–10, default 5) and an exclusive `afterPly` cursor (default 0). Candidates are
-  processed in ascending ply order. Follow `nextAfterPly` until it is null. The response includes
-  `createdCount`, `existingCount`, `reviewCount` (across both new and existing exercises on the page),
-  `puzzleIds`, and `nextAfterPly`. The legacy `rejectedCount` and `rejections` fields stay empty.
-  A partial failure includes confirmed counts in `progress` and keeps committed exercises.
-  Repeat the same request to retry. Adjust the improvement threshold on the analysis request.
+- `POST /analyses/:id/puzzles/generate` requires a completed analysis and returns
+  202 with a generation ID and status URL in both the body and `Location`.
+  Accepts `limit` (1–10, default 5) and an exclusive `afterPly` cursor (default 0).
+  Use `{"all":true}` for a single operation across all remaining candidates.
+  Equivalent requests return the existing operation and its current status.
+- `GET /puzzle-generations/:id` returns lifecycle, timestamps, attempt count,
+  total and processed candidates, created, existing, review, rejected and failed
+  counts, confirmed puzzle IDs, rejections, and `nextAfterPly` when a bounded
+  page has more candidates. The total is available once the worker counts
+  eligible candidates. A failed operation may contain successful results.
+- `GET /analyses/:id/puzzle-generations` returns the last 20 operations, newest
+  first. `POST /puzzle-generations/:id/retry` returns 202 for a retryable failure.
+  Retry resumes that operation and preserves its progress and puzzle IDs.
 - `GET /puzzles` lists both exercise modes. Filter by `gameId` and/or `username` of the player to
   move. Optional `limit` (1–100, default 20) and exclusive UUID `cursor` provide keyset pagination.
   Pass the returned `nextCursor` with the same filters to read the next page.
@@ -441,7 +554,12 @@ base=http://127.0.0.1:3000
 game_id='YOUR_STORED_GAME_UUID'
 analysis=$(curl -fsS --json '{"scope":"white"}' "$base/games/$game_id/analyze")
 analysis_id=$(printf '%s' "$analysis" | node -pe 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).id')
-curl -fsS --json '{"limit":10}' "$base/analyses/$analysis_id/puzzles/generate"
+# Repeat this GET until the analysis is COMPLETED.
+curl -fsS "$base/analyses/$analysis_id"
+generation=$(curl -fsS --json '{"all":true}' "$base/analyses/$analysis_id/puzzles/generate")
+generation_url=$(node -pe 'JSON.parse(process.argv[1]).statusUrl' "$generation")
+# Repeat this GET until generation is COMPLETED.
+curl -fsS "$base$generation_url"
 curl -fsS "$base/puzzles?gameId=$game_id"
 ```
 
@@ -473,19 +591,25 @@ the repository root:
 test -f .env || cp .env.example .env
 npm ci
 npm --prefix frontend ci
-docker compose up -d --wait postgres
+docker compose up -d --wait postgres redis
 npx prisma migrate deploy
 npm run dev
 ```
 
-In a second terminal:
+Once the API compiles, run these in two more terminals:
+
+```sh
+npm run dev:worker
+```
 
 ```sh
 npm --prefix frontend run dev
 ```
 
-Vite applies React and CSS changes in the browser as you save them. Keep both
-development commands running while editing the app.
+Vite applies React and CSS changes in the browser as you save them. Game review
+loads durable operation history when opened and polls only while the selected
+operation is pending. Requests stay sequential, back off on temporary failures,
+and are cancelled when you leave the page. A reload restores the saved job state.
 
 Open [http://127.0.0.1:5173](http://127.0.0.1:5173). By default, Vite forwards requests
 under `/api` to `http://127.0.0.1:3000` and strips the prefix. For a different backend port,
@@ -687,7 +811,8 @@ PostgreSQL integration test. From the repository root with Node.js 24:
 
 ```sh
 test -f .env || cp .env.example .env
-docker compose up -d --wait postgres-test
+docker compose up -d --wait postgres-test redis-test
+export TEST_REDIS_URL=redis://127.0.0.1:56379
 npm run build
 node --env-file-if-exists=.env --test \
   --test-name-pattern='persists attempts and advances deterministically' \

@@ -20,6 +20,8 @@ export const pgn =
 export const analysis = {
   id: analysisId,
   status: 'COMPLETED',
+  attempts: 1,
+  retryable: false,
   scope: 'WHITE',
   mistakeCount: 1,
   createdAt: date,
@@ -88,4 +90,23 @@ export const dueTrainingPuzzle = {
   cycleId: trainingCycle,
   stage: 0,
   nextReviewAt: date,
+};
+
+export const generationId = 'c0d8e6e2-a8f7-4e12-8147-4a369742f64b';
+export const generation = {
+  id: generationId,
+  status: 'COMPLETED',
+  attempts: 1,
+  retryable: false,
+  failureCode: null,
+  totalCount: 2,
+  processedCount: 2,
+  failedCount: 0,
+  createdCount: 2,
+  existingCount: 0,
+  rejectedCount: 0,
+  reviewCount: 1,
+  puzzleIds: [puzzleId, otherPuzzleId],
+  rejections: [],
+  nextAfterPly: null,
 };

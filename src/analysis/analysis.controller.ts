@@ -1,23 +1,16 @@
 import type { ServerResponse } from 'node:http';
 import { BadRequestException, Body, Controller, Get, HttpCode, HttpException, Param, Post, Res } from '@nestjs/common';
+import { OperationsRepository } from '../background/operations.repository.js';
 import { readAnalysisRequest } from './analysis-contract.js';
-import { AnalysisError, AnalyzeGame } from './analyze-game.js';
+import { AnalysisError, AnalyzeGame, analysisDatabase } from './analyze-game.js';
 
 const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
-const errors: Record<AnalysisError['code'], { status: number; message: string }> = {
-  game_not_found: { status: 404, message: 'Game not found' },
-  analysis_not_found: { status: 404, message: 'Analysis not found' },
-  analysis_running: { status: 409, message: 'An equivalent analysis is already running' },
-  analysis_capacity_reached: { status: 429, message: 'All local analysis slots are in use' },
-  database_error: { status: 503, message: 'Could not access or save analysis data' },
-  analyzer_unavailable: { status: 503, message: 'The local analyzer is unavailable' },
-  analyzer_timeout: { status: 504, message: 'Analysis exceeded its time limit' },
-  analyzer_failed: { status: 502, message: 'The local analyzer failed' },
-  invalid_pgn: { status: 422, message: 'The analyzer could not read the stored PGN' },
-  invalid_analyzer_output: { status: 502, message: 'The local analyzer returned invalid output' },
-  analyzer_output_limit: { status: 502, message: 'The local analyzer exceeded an output limit' },
-  analysis_cancelled: { status: 503, message: 'Analysis was cancelled' },
+const errors: Record<AnalysisError['code'], [number, string]> = {
+  game_not_found: [404, 'Game not found'],
+  analysis_not_found: [404, 'Analysis not found'],
+  retry_not_available: [409, 'Analysis cannot be retried'],
+  database_error: [503, 'Could not access or save analysis data'],
 };
 
 function readId(id: string): string {
@@ -39,31 +32,38 @@ async function respond<T>(operation: Promise<T>): Promise<T> {
     return await operation;
   } catch (error) {
     if (!(error instanceof AnalysisError)) throw error;
-    const { status, message } = errors[error.code];
-    throw new HttpException({
-      code: error.code, message, ...(error.analysisId ? { analysisId: error.analysisId } : {}),
-    }, status);
+    const [status, message] = errors[error.code];
+    throw new HttpException({ code: error.code, message }, status);
   }
 }
 
 @Controller()
 export class AnalysisController {
-  constructor(private readonly analyzeGame: AnalyzeGame) {}
+  constructor(private readonly analyzeGame: AnalyzeGame, private readonly operations: OperationsRepository) {}
 
   @Post('games/:id/analyze')
-  @HttpCode(200)
-  async analyze(@Param('id') id: string, @Body() body: unknown, @Res({ passthrough: true }) response: ServerResponse) {
-    const gameId = readId(id);
+  async analyze(@Param('id') id: string, @Body() body: unknown, @Res() response: ServerResponse) {
     const { scope, settings } = readBody(body);
-    const cancellation = new AbortController();
-    const cancel = () => cancellation.abort();
-    response.once('close', cancel);
-    if (response.destroyed) cancel();
-    try {
-      return await respond(this.analyzeGame.execute(gameId, scope, settings, cancellation.signal));
-    } finally {
-      response.removeListener('close', cancel);
-    }
+    const { id: analysisId, status, reused, durationMs, mistakeCount } = await respond(this.analyzeGame.register(readId(id), scope, settings));
+    const statusUrl = `/analyses/${analysisId}`;
+    response.statusCode = status === 'COMPLETED' || status === 'FAILED' ? 200 : 202;
+    response.setHeader('Location', statusUrl);
+    response.setHeader('Content-Type', 'application/json');
+    response.end(JSON.stringify({ id: analysisId, status, reused, durationMs, mistakeCount, statusUrl }));
+  }
+
+  @Post('analyses/:id/retry')
+  @HttpCode(202)
+  async retry(@Param('id') id: string, @Res({ passthrough: true }) response: ServerResponse) {
+    const analysisId = readId(id);
+    return respond((async () => {
+      const result = await analysisDatabase(this.operations.retry(analysisId, 'ANALYSIS'));
+      if (result === 'missing') throw new AnalysisError('analysis_not_found');
+      if (result === 'conflict') throw new AnalysisError('retry_not_available');
+      const statusUrl = `/analyses/${analysisId}`;
+      response.setHeader('Location', statusUrl);
+      return { id: analysisId, status: 'QUEUED', statusUrl };
+    })());
   }
 
   @Get('games/:id/analyses')

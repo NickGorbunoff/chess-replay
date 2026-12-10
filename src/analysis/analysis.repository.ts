@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
+import { canRetry } from '../background/job.js';
 import { DatabaseService } from '../database/database.service.js';
 import { Prisma, type AnalysisScope as DbScope } from '../generated/prisma/client.js';
 import { type AnalysisScope, type AnalysisSettings, type AnalyzerResult, contractVersion } from './analysis-contract.js';
@@ -12,6 +13,7 @@ const summary = {
   scope: true,
   status: true,
   engineVersion: true,
+  engineIdentity: true,
   contractVersion: true,
   settings: true,
   positions: true,
@@ -21,88 +23,79 @@ const summary = {
   startedAt: true,
   completedAt: true,
   _count: { select: { mistakes: true } },
+  operations: { where: { kind: 'ANALYSIS' }, take: 1, select: {
+    status: true, attempts: true, startedAt: true, failureCode: true,
+  } },
 } satisfies Prisma.AnalysisSelect;
 
 type AnalysisSummary = Prisma.AnalysisGetPayload<{ select: typeof summary }>;
 
-function withMistakeCount<T extends AnalysisSummary>({ _count, ...record }: T) {
-  return { ...record, mistakeCount: _count.mistakes };
+function withMistakeCount<T extends AnalysisSummary>({ _count, operations: [operation], ...record }: T) {
+  return {
+    ...record, status: operation?.status ?? record.status, attempts: operation?.attempts ?? 0,
+    startedAt: operation ? operation.startedAt : record.startedAt,
+    failureCode: operation ? operation.failureCode : record.failureCode,
+    retryable: operation?.status === 'FAILED' && canRetry(operation.failureCode),
+    mistakeCount: _count.mistakes,
+  };
 }
 
 @Injectable()
 export class AnalysisRepository {
   constructor(private readonly database: DatabaseService) {}
 
-  async claim(gameId: string, scope: AnalysisScope, fingerprint: string, settings: AnalysisSettings, leaseMs: number) {
-    const identity = { gameId, scope: scopes[scope], fingerprint };
-    const now = new Date();
-    const attemptId = randomUUID();
-    const attempt = {
-      status: 'RUNNING' as const,
-      startedAt: now,
-      leaseUntil: new Date(now.getTime() + leaseMs),
-      attemptId,
-    };
-    const [inserted] = await this.database.client.analysis.createManyAndReturn({
-      data: { ...identity, ...attempt, settings, contractVersion },
-      skipDuplicates: true,
-      select: { id: true },
-    });
-    if (inserted) return { kind: 'claimed' as const, id: inserted.id, attemptId };
-
-    // The failed or expired row is reclaimed only if another request has not already reclaimed it.
-    const [reclaimed] = await this.database.client.analysis.updateManyAndReturn({
-      where: { ...identity, OR: [{ status: 'FAILED' }, { status: 'RUNNING', leaseUntil: { lte: now } }] },
-      data: { ...attempt, engineVersion: null, positions: null, durationMs: null, completedAt: null, failureCode: null },
-      select: { id: true },
-    });
-    if (reclaimed) return { kind: 'claimed' as const, id: reclaimed.id, attemptId };
-
-    const row = await this.findEquivalent(gameId, scope, fingerprint);
-    if (!row) throw new Error('Analysis claim could not be read');
-    return { kind: 'existing' as const, row };
-  }
-
-  async findEquivalent(gameId: string, scope: AnalysisScope, fingerprint: string) {
-    const row = await this.database.client.analysis.findUnique({
-      where: { gameId_scope_fingerprint: { gameId, scope: scopes[scope], fingerprint } },
-      select: { ...summary, leaseUntil: true },
-    });
-    return row && withMistakeCount(row);
-  }
-
-  async complete(id: string, attemptId: string, result: AnalyzerResult, durationMs: number): Promise<boolean> {
-    return this.database.client.$transaction(async (transaction) => {
-      const { count } = await transaction.analysis.updateMany({
-        where: { id, attemptId, status: 'RUNNING' },
-        data: {
-          status: 'COMPLETED', engineVersion: result.engineVersion, positions: result.positions,
-          durationMs, completedAt: new Date(),
-        },
+  register(gameId: string, scope: AnalysisScope, fingerprint: string, settings: AnalysisSettings, revision: string) {
+    return this.database.client.$transaction(async (tx) => {
+      const identity = { gameId, scope: scopes[scope], fingerprint };
+      if (revision === '0.1.0') {
+        const previous = await tx.analysis.findFirst({
+          where: {
+            gameId, scope: identity.scope, contractVersion, settings: { equals: settings },
+            status: 'COMPLETED', operations: { none: { kind: 'ANALYSIS' } },
+          },
+          orderBy: [{ completedAt: 'desc' }, { id: 'desc' }], select: summary,
+        });
+        if (previous) return { ...withMistakeCount(previous), reused: true };
+      }
+      const now = new Date();
+      const [inserted] = await tx.analysis.createManyAndReturn({
+        data: { ...identity, settings, contractVersion, status: 'RUNNING',
+          startedAt: now, leaseUntil: now, attemptId: randomUUID() },
+        skipDuplicates: true, select: { id: true },
       });
-      if (!count) return false;
-
-      await transaction.mistake.createMany({
-        data: result.mistakes.map((mistake) => ({
-          ...mistake,
-          training: mistake.training ? {
-            accepted_moves: mistake.training.accepted_moves,
-            lines: mistake.training.lines.map((line) => ({ ...line })),
-          } : Prisma.DbNull,
-          analysisId: id,
-          color: mistake.color === 'white' ? 'WHITE' : 'BLACK',
-        })),
+      if (inserted) {
+        await tx.backgroundOperation.create({ data: { analysisId: inserted.id, kind: 'ANALYSIS', revision } });
+      }
+      const row = await tx.analysis.findUniqueOrThrow({
+        where: { gameId_scope_fingerprint: identity }, select: summary,
       });
-      return true;
+      return { ...withMistakeCount(row), reused: !inserted };
     });
   }
 
-  async fail(id: string, attemptId: string, failureCode: string, durationMs: number) {
-    const { count } = await this.database.client.analysis.updateMany({
+  async complete(transaction: Prisma.TransactionClient, id: string, attemptId: string,
+    result: AnalyzerResult, durationMs: number, engineIdentity: string): Promise<boolean> {
+    const { count } = await transaction.analysis.updateMany({
       where: { id, attemptId, status: 'RUNNING' },
-      data: { status: 'FAILED', failureCode, durationMs, completedAt: new Date() },
+      data: {
+        status: 'COMPLETED', engineVersion: result.engineVersion, engineIdentity, positions: result.positions,
+        durationMs, completedAt: new Date(),
+      },
     });
-    return count > 0;
+    if (!count) return false;
+
+    await transaction.mistake.createMany({
+      data: result.mistakes.map((mistake) => ({
+        ...mistake,
+        training: mistake.training ? {
+          accepted_moves: mistake.training.accepted_moves,
+          lines: mistake.training.lines.map((line) => ({ ...line })),
+        } : Prisma.DbNull,
+        analysisId: id,
+        color: mistake.color === 'white' ? 'WHITE' : 'BLACK',
+      })),
+    });
+    return true;
   }
 
   async list(gameId: string) {

@@ -1,10 +1,11 @@
 import type { ServerResponse } from 'node:http';
 import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post, Query, Res } from '@nestjs/common';
+import { OperationsRepository } from '../background/operations.repository.js';
 import { isUciMove } from '../analysis/analysis-contract.js';
 import { normalizeChessComUsername } from '../games/chesscom/chesscom.client.js';
 import { isRecord } from './puzzle-contract.js';
 import { respond } from './puzzle-http.js';
-import { PuzzlesService } from './puzzles.service.js';
+import { PuzzleError, PuzzlesService } from './puzzles.service.js';
 
 
 function invalid(message: string): never {
@@ -38,22 +39,66 @@ async function cancellable<T>(response: ServerResponse, operation: (signal: Abor
   }
 }
 
+async function generationDatabase<T>(operation: Promise<T>) {
+  try {
+    return await operation;
+  } catch (error) {
+    throw new PuzzleError('database_error', { cause: error });
+  }
+}
+
 @Controller()
 export class PuzzlesController {
-  constructor(private readonly puzzles: PuzzlesService) {}
+  constructor(private readonly puzzles: PuzzlesService, private readonly operations: OperationsRepository) {}
 
   @Post('analyses/:id/puzzles/generate')
-  @HttpCode(200)
+  @HttpCode(202)
   generate(@Param('id') id: string, @Body() input: unknown, @Res({ passthrough: true }) response: ServerResponse) {
     const analysisId = readId(id, 'id');
     const body = input === undefined ? {} : input;
     if (!isRecord(body)) invalid('Generation settings must be an object');
-    const limit = integer(body.limit, 'limit', 1, 10, 5);
+    if (body.all !== undefined && typeof body.all !== 'boolean') invalid('all must be a boolean');
+    if (body.all && body.limit !== undefined) invalid('all cannot be combined with limit');
+    const limit = body.all ? 0 : integer(body.limit, 'limit', 1, 10, 5);
     const afterPly = integer(body.afterPly, 'afterPly', 0, 2_147_483_647, 0);
     if (body.minImprovementCp !== undefined || body.minMarginCp !== undefined) {
       invalid('Exercise thresholds are set during analysis');
     }
-    return cancellable(response, (signal) => this.puzzles.generate(analysisId, limit, afterPly, signal));
+    return respond((async () => {
+      const result = await generationDatabase(this.operations.registerGeneration(analysisId, limit, afterPly));
+      if (result.error) throw new PuzzleError(result.error);
+      const statusUrl = `/puzzle-generations/${result.operation.id}`;
+      response.setHeader('Location', statusUrl);
+      return { ...result.operation, statusUrl };
+    })());
+  }
+
+  @Get('analyses/:id/puzzle-generations')
+  history(@Param('id') id: string) {
+    return respond(generationDatabase(this.operations.generations(readId(id, 'id'))));
+  }
+
+  @Get('puzzle-generations/:id')
+  generation(@Param('id') id: string) {
+    return respond((async () => {
+      const result = await generationDatabase(this.operations.generation(readId(id, 'id')));
+      if (!result) throw new PuzzleError('generation_not_found');
+      return result;
+    })());
+  }
+
+  @Post('puzzle-generations/:id/retry')
+  @HttpCode(202)
+  retry(@Param('id') id: string, @Res({ passthrough: true }) response: ServerResponse) {
+    const operationId = readId(id, 'id');
+    return respond((async () => {
+      const result = await generationDatabase(this.operations.retry(operationId, 'GENERATION'));
+      if (result === 'missing') throw new PuzzleError('generation_not_found');
+      if (result === 'conflict') throw new PuzzleError('retry_not_available');
+      const statusUrl = `/puzzle-generations/${operationId}`;
+      response.setHeader('Location', statusUrl);
+      return { id: operationId, status: 'QUEUED', statusUrl };
+    })());
   }
 
   @Get('puzzles')

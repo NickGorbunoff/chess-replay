@@ -5,6 +5,7 @@ import {
   blackPuzzle,
   game,
   gameId,
+  generation,
   pgn,
   puzzle,
   puzzleId,
@@ -44,25 +45,41 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
     if (pathname.endsWith('/analyze')) {
       analyzed = true;
       return route.fulfill({
+        status: 202,
         json: {
           id: analysisId,
-          status: 'COMPLETED',
-          durationMs: 2000,
-          mistakeCount: 1,
+          status: 'QUEUED',
+          durationMs: null,
+          mistakeCount: 0,
           reused: false,
+          statusUrl: `/analyses/${analysisId}`,
         },
       });
     }
-    if (pathname.endsWith('/generate'))
+    if (pathname.endsWith('/puzzle-generations')) return route.fulfill({ json: [] });
+    if (pathname.endsWith('/generate')) {
+      expect(body).toEqual({ all: true });
+      return route.fulfill({
+        status: 202,
+        json: {
+          ...generation,
+          status: 'QUEUED',
+          totalCount: 0,
+          processedCount: 0,
+          createdCount: 0,
+          reviewCount: 0,
+        },
+      });
+    }
+    if (pathname === `/api/puzzle-generations/${generation.id}`)
       return route.fulfill({
         json: {
+          ...generation,
+          totalCount: 1,
+          processedCount: 1,
           createdCount: 1,
-          existingCount: 0,
-          rejectedCount: 0,
           reviewCount: 0,
           puzzleIds: [puzzleId],
-          rejections: [],
-          nextAfterPly: null,
         },
       });
     if (pathname === `/api/analyses/${analysisId}`) return route.fulfill({ json: analysis });
@@ -119,9 +136,9 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
   await page.getByRole('button', { name: 'Next move' }).click();
   await expect(page.getByText('Move 1 · e4')).toBeVisible();
   await page.getByRole('button', { name: 'Start analysis' }).click();
-  await expect(page.getByText('Analysis complete. 1 mistake candidates.')).toBeVisible();
+  await expect(page.getByText('Analysis accepted.')).toBeVisible();
   await page.getByRole('button', { name: 'Generate exercises' }).click();
-  await expect(page.getByText('1 created · 0 existing · 0 for review')).toBeVisible();
+  await expect(page.getByText(/1 created · 0 existing · 0 for review/)).toBeVisible();
   await page.getByRole('link', { name: /Go to training/ }).click();
   const board = page
     .getByRole('region', { name: 'Puzzle board' })

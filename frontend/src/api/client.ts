@@ -108,20 +108,23 @@ export const api = {
   analysis: (id: string, signal: AbortSignal) =>
     request(`/analyses/${encodeURIComponent(id)}`, contract.analysisDetails, signal),
   analyze: (id: string, scope: 'white' | 'black' | 'both', signal: AbortSignal) =>
+    request(`/games/${encodeURIComponent(id)}/analyze`, contract.analysisRun, signal, { scope }),
+  retryAnalysis: (id: string, signal: AbortSignal) =>
+    request(`/analyses/${encodeURIComponent(id)}/retry`, contract.acceptedRetry, signal, {}),
+  generate: (id: string, signal: AbortSignal) =>
+    request(`/analyses/${encodeURIComponent(id)}/puzzles/generate`, contract.generation, signal, {
+      all: true,
+    }),
+  generations: (id: string, signal: AbortSignal) =>
+    request(`/analyses/${encodeURIComponent(id)}/puzzle-generations`, contract.generations, signal),
+  generation: (id: string, signal: AbortSignal) =>
+    request(`/puzzle-generations/${encodeURIComponent(id)}`, contract.generation, signal),
+  retryGeneration: (id: string, signal: AbortSignal) =>
     request(
-      `/games/${encodeURIComponent(id)}/analyze`,
-      contract.analysisRun,
+      `/puzzle-generations/${encodeURIComponent(id)}/retry`,
+      contract.acceptedRetry,
       signal,
-      { scope },
-      120_000,
-    ),
-  generate: (id: string, afterPly: number, signal: AbortSignal) =>
-    request(
-      `/analyses/${encodeURIComponent(id)}/puzzles/generate`,
-      contract.generated,
-      signal,
-      { afterPly, limit: 10 },
-      120_000,
+      {},
     ),
   puzzles: (username: string, limit: number, signal: AbortSignal, cursor?: string) =>
     request(paged('/puzzles', username, limit, cursor), contract.puzzlePage, signal),
