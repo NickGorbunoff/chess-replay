@@ -1,9 +1,29 @@
+x-database-url: &database-url
+  DATABASE_URL: ${CONTAINER_DATABASE_URL:-postgresql://chessreplay:chessreplay@postgres:5432/chessreplay}
+
+x-analyzer-environment: &analyzer-environment
+  ANALYZER_DIRECTORY: ${CONTAINER_ANALYZER_DIRECTORY:-/app}
+  ANALYZER_PYTHON: ${CONTAINER_ANALYZER_PYTHON:-/opt/analyzer/bin/python}
+  STOCKFISH_PATH: ${CONTAINER_STOCKFISH_PATH:-/usr/local/bin/stockfish}
+  ANALYZER_REVISION: ${ANALYZER_REVISION:-0.1.0}
+  ANALYZER_TIMEOUT_MS: ${ANALYZER_TIMEOUT_MS:-90000}
+  ANALYZER_CONCURRENCY: ${ANALYZER_CONCURRENCY:-1}
+  ANALYZER_STDOUT_BYTES: ${ANALYZER_STDOUT_BYTES:-1048576}
+  ANALYZER_STDERR_BYTES: ${ANALYZER_STDERR_BYTES:-65536}
+
+x-app: &app
+  image: chessreplay-app:${COMPOSE_PROJECT_NAME:-chess-replay}
+  build:
+    context: .
+    target: app
+  init: true
+  restart: unless-stopped
+
 services:
   redis:
     image: redis:8.10.3-alpine
     command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction']
-    ports:
-      - '127.0.0.1:6379:6379'
+    restart: unless-stopped
     volumes:
       - redis-data:/data
     healthcheck:
@@ -26,10 +46,9 @@ services:
     image: postgres:18
     environment:
       POSTGRES_USER: chessreplay
-      POSTGRES_PASSWORD: chessreplay
+      POSTGRES_PASSWORD: ${CONTAINER_POSTGRES_PASSWORD:-chessreplay}
       POSTGRES_DB: chessreplay
-    ports:
-      - '127.0.0.1:5432:5432'
+    restart: unless-stopped
     volumes:
       - postgres-data:/var/lib/postgresql
     healthcheck:
@@ -37,6 +56,85 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+  migrate:
+    build:
+      context: .
+      target: migrate
+    environment: *database-url
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    <<: *app
+    environment:
+      <<: [*database-url, *analyzer-environment]
+      PORT: 3000
+      CHESSCOM_USER_AGENT: ${CHESSCOM_USER_AGENT:-ChessReplay/0.1}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/health', { signal: AbortSignal.timeout(2000) }).then(r => { if (!r.ok) process.exitCode = 1; }, () => { process.exitCode = 1; })"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  worker:
+    <<: *app
+    command: ['node', 'dist/worker.js']
+    environment:
+      <<: [*database-url, *analyzer-environment]
+      REDIS_URL: ${CONTAINER_REDIS_URL:-redis://redis:6379}
+      QUEUE_PREFIX: ${QUEUE_PREFIX:-chessreplay}
+      ANALYSIS_WORKER_CONCURRENCY: ${ANALYSIS_WORKER_CONCURRENCY:-1}
+      GENERATION_WORKER_CONCURRENCY: ${GENERATION_WORKER_CONCURRENCY:-1}
+      JOB_MAX_ATTEMPTS: ${JOB_MAX_ATTEMPTS:-3}
+      JOB_BACKOFF_MS: ${JOB_BACKOFF_MS:-2000}
+      JOB_RECONCILE_MS: ${JOB_RECONCILE_MS:-1000}
+      WORKER_SHUTDOWN_MS: ${WORKER_SHUTDOWN_MS:-15000}
+      GENERATION_TIMEOUT_MS: ${GENERATION_TIMEOUT_MS:-60000}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    stop_grace_period: 330s
+    healthcheck:
+      # Worker keeps the container running. Check its broker through the same URL.
+      test:
+        - CMD
+        - node
+        - --input-type=module
+        - -e
+        - >-
+          import { Redis } from 'ioredis';
+          const client = new Redis(process.env.REDIS_URL, { lazyConnect: true, retryStrategy: () => null,
+          connectTimeout: 1000, commandTimeout: 1000 });
+          client.on('error', () => { process.exitCode = 1; });
+          try { if (await client.ping() !== 'PONG') process.exitCode = 1; }
+          catch { process.exitCode = 1; }
+          finally { client.disconnect(); }
+      interval: 10s
+      timeout: 4s
+      retries: 6
+
+  frontend:
+    build:
+      context: frontend
+    ports:
+      - '127.0.0.1:${APP_PORT:-8080}:8080'
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1:8080/api/health']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   postgres-test:
     image: postgres:18
     profiles: [test]

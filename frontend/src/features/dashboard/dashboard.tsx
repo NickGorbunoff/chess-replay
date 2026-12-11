@@ -1,7 +1,7 @@
 import { DEFAULT_POSITION } from 'chess.js';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { api, describeError } from '../../api/client';
 import type { imported } from '../../api/contracts';
 import { useAction, useLoad } from '../../api/hooks';
@@ -95,22 +95,40 @@ function Counts({ username, revision }: { username: string; revision: number }) 
 
 export function Dashboard() {
   const { username, remembered, select } = usePlayer();
+  const navigate = useNavigate();
   const [input, setInput] = useState(username);
+  const [openingGames, setOpeningGames] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState<ImportResult>();
   const [revision, setRevision] = useState(0);
   const action = useAction();
+  const showLibrary = username && !openingGames;
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (action.busy) return;
+  function readPlayer() {
     const player = normalizeUsername(input);
     setResult(undefined);
     if (!player) {
       setError('Enter a Chess.com username using letters, numbers, underscores, or hyphens.');
-      return;
+      return '';
     }
     setError('');
+    return player;
+  }
+
+  function viewGames(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (action.busy) return;
+    const player = readPlayer();
+    if (!player) return;
+    setOpeningGames(true);
+    select(player);
+    navigate('/games');
+  }
+
+  function importGames() {
+    if (action.busy) return;
+    const player = readPlayer();
+    if (!player) return;
     action.run(
       (signal) => api.importGames(player, signal),
       (imported) => {
@@ -142,11 +160,11 @@ export function Dashboard() {
       </section>
       <div className="dashboard-grid">
         <section className="card import-card">
-          <h2>Import games</h2>
+          <h2>Chess.com player</h2>
           <p className="muted">
-            Bring in up to 20 recent rapid, blitz, or bullet games from a public Chess.com profile.
+            View saved games or import up to 20 recent rapid, blitz, or bullet games.
           </p>
-          <form onSubmit={submit} noValidate>
+          <form onSubmit={viewGames} noValidate>
             <label htmlFor="username">Chess.com username</label>
             <div className="input-row">
               <div className="input-prefix">
@@ -164,6 +182,14 @@ export function Dashboard() {
                 />
               </div>
               <button type="submit" className="button primary" disabled={action.busy}>
+                View saved games
+              </button>
+              <button
+                type="button"
+                className="button secondary"
+                disabled={action.busy}
+                onClick={importGames}
+              >
                 {action.busy ? 'Importing…' : 'Import games'}
               </button>
             </div>
@@ -192,7 +218,7 @@ export function Dashboard() {
         </section>
         <section aria-label="Player library" className="library">
           <h2>Player library</h2>
-          {username ? (
+          {showLibrary ? (
             <Counts username={username} revision={revision} />
           ) : (
             <div className="card library-empty">
@@ -204,7 +230,7 @@ export function Dashboard() {
           )}
         </section>
       </div>
-      {username && <TrainingProgressCard key={username} username={username} />}
+      {showLibrary && <TrainingProgressCard key={username} username={username} />}
     </>
   );
 }

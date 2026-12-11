@@ -126,3 +126,24 @@ jobs:
           report="$RUNNER_TEMP/games-integration.tap"
           node --test --test-reporter=tap test/games.integration.test.js | tee "$report"
           grep -Eq '^ok [0-9]+ - real Python and Stockfish analysis through REST$' "$report"
+
+  docker:
+    name: Docker (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and verify the full Compose stack
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: sh scripts/docker-smoke.sh

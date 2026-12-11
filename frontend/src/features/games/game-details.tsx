@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { api, describeError } from '../../api/client';
 import type { AnalysisSummary, Game, Generation } from '../../api/contracts';
 import { useAction, useLoad } from '../../api/hooks';
@@ -149,7 +149,7 @@ function GameReview({ game, beforePly }: { game: Game & { pgn: string }; beforeP
           )}
         </section>
         <AnalysisPanel
-          id={game.id}
+          game={game}
           initialScope={playerSide}
           jump={(beforePly) => setPly(Math.max(0, Math.min(positions, beforePly)))}
         />
@@ -159,14 +159,15 @@ function GameReview({ game, beforePly }: { game: Game & { pgn: string }; beforeP
 }
 
 function AnalysisPanel({
-  id,
+  game,
   initialScope,
   jump,
 }: {
-  id: string;
+  game: Game;
   initialScope: Scope;
   jump: (ply: number) => void;
 }) {
+  const { id } = game;
   const [scope, setScope] = useState(initialScope);
   const [selected, setSelected] = useState<string>();
   const [status, setStatus] = useState<{ text: string; tone: 'success' | 'error' }>();
@@ -293,7 +294,19 @@ function AnalysisPanel({
             </Notice>
           )}
           {active.status === 'COMPLETED' && (
-            <CompletedAnalysis key={active.id} summary={active} jump={jump} disabled={run.busy} />
+            <CompletedAnalysis
+              key={active.id}
+              summary={active}
+              trainingPlayer={
+                active.scope === 'WHITE'
+                  ? game.whiteUsername
+                  : active.scope === 'BLACK'
+                    ? game.blackUsername
+                    : undefined
+              }
+              jump={jump}
+              disabled={run.busy}
+            />
           )}
         </>
       )}
@@ -303,13 +316,17 @@ function AnalysisPanel({
 
 function CompletedAnalysis({
   summary,
+  trainingPlayer,
   jump,
   disabled,
 }: {
   summary: AnalysisSummary;
+  trainingPlayer?: string;
   jump: (ply: number) => void;
   disabled: boolean;
 }) {
+  const { username, select } = usePlayer();
+  const navigate = useNavigate();
   const details = useLoad(summary.id, (signal) => api.analysis(summary.id, signal));
   const action = useAction();
   const history = useLoad(summary.id, (signal) => api.generations(summary.id, signal));
@@ -435,7 +452,20 @@ function CompletedAnalysis({
           )}
           {progress.createdCount + progress.existingCount > 0 && (
             <p>
-              <Link to="/training">Go to training →</Link>
+              {trainingPlayer && trainingPlayer !== username ? (
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => {
+                    select(trainingPlayer);
+                    navigate('/training');
+                  }}
+                >
+                  Train as @{trainingPlayer} →
+                </button>
+              ) : (
+                <Link to="/training">Go to training →</Link>
+              )}
             </p>
           )}
         </Notice>
