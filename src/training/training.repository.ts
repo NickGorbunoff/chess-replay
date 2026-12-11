@@ -3,15 +3,18 @@ import { Injectable } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { exerciseFingerprint } from '../puzzles/puzzles.repository.js';
-import { type Outcome, reviewStatus, schedule } from './schedule.js';
+import { type HintLevel, type Outcome, initialCycleKey, reviewStatus, schedule } from './schedule.js';
 import { TrainingClock } from './training-clock.js';
 import { TrainingError } from './training-error.js';
 
-export interface Submission {
+export interface ReviewCycle {
   learnerId: string;
   puzzleId: string;
-  idempotencyKey: string;
   cycleId: string | null;
+}
+
+export interface Submission extends ReviewCycle {
+  idempotencyKey: string;
   move: string;
 }
 
@@ -34,6 +37,7 @@ interface QueueRow {
   moveNumber: number;
   cycleId: string | null;
   stage: number;
+  hintLevel: number;
   nextReviewAt: Date | null;
   order: number;
   dueAt: Date;
@@ -41,7 +45,7 @@ interface QueueRow {
 
 const learnerFields = { id: true, username: true } satisfies Prisma.LearnerSelect;
 const attemptFields = {
-  id: true, puzzleId: true, move: true, outcome: true, attemptedAt: true, requestCycleId: true,
+  id: true, puzzleId: true, move: true, outcome: true, attemptedAt: true, requestCycleId: true, hintLevel: true,
   stageAfter: true, cycleAfter: true, nextReviewAfter: true,
 } satisfies Prisma.PuzzleAttemptSelect;
 
@@ -61,13 +65,29 @@ function response(attempt: Prisma.PuzzleAttemptGetPayload<{ select: typeof attem
       attempt.requestCycleId !== submission.cycleId) throw new TrainingError('idempotency_conflict');
   return {
     id: attempt.id, correct: attempt.outcome === 'CORRECT', outcome: attempt.outcome,
-    attemptedAt: attempt.attemptedAt, stage: attempt.stageAfter, cycleId: attempt.cycleAfter,
+    hintLevel: attempt.hintLevel, attemptedAt: attempt.attemptedAt, stage: attempt.stageAfter, cycleId: attempt.cycleAfter,
     nextReviewAt: attempt.nextReviewAfter,
     status: reviewStatus({
       stage: attempt.stageAfter, nextReviewAt: attempt.nextReviewAfter, lastReviewedAt: null,
     }, attempt.attemptedAt),
   };
 }
+
+// A learner exists before the first review. Hint writes and attempts lock the same row.
+async function lockLearner(tx: Prisma.TransactionClient, learnerId: string) {
+  const [learner] = await tx.$queryRaw<{ username: string }[]>`
+    SELECT username FROM "Learner" WHERE id = ${learnerId}::uuid FOR UPDATE`;
+  if (!learner) throw new TrainingError('learner_not_found');
+  return learner;
+}
+
+async function ensureEligible(tx: Prisma.TransactionClient, username: string, puzzleId: string) {
+  const [puzzle] = await tx.$queryRaw<{ id: string }[]>`
+    SELECT id FROM (${eligible(username)}) p WHERE id = ${puzzleId}::uuid`;
+  if (!puzzle) throw new TrainingError('puzzle_not_found');
+}
+
+const hintTimestamp = { 1: 'pieceAt', 2: 'moveAt', 3: 'explainedAt' } as const;
 
 @Injectable()
 export class TrainingRepository {
@@ -107,37 +127,77 @@ export class TrainingRepository {
   record(submission: Submission, outcome: Outcome) {
     const { learnerId, puzzleId, idempotencyKey, cycleId: requestCycleId, move } = submission;
     return this.database.client.$transaction(async (tx) => {
-      // A learner row also exists before the first review. Serializing here covers that insert race.
-      const [learner] = await tx.$queryRaw<{ username: string }[]>`
-        SELECT username FROM "Learner" WHERE id = ${learnerId}::uuid FOR UPDATE`;
-      if (!learner) throw new TrainingError('learner_not_found');
+      const learner = await lockLearner(tx, learnerId);
       const prior = await tx.puzzleAttempt.findUnique({
         where: { learnerId_idempotencyKey: { learnerId, idempotencyKey } }, select: attemptFields,
       });
       if (prior) return response(prior, submission);
 
-      const [puzzle] = await tx.$queryRaw<{ id: string }[]>`
-        SELECT id FROM (${eligible(learner.username)}) p WHERE id = ${puzzleId}::uuid`;
-      if (!puzzle) throw new TrainingError('puzzle_not_found');
+      await ensureEligible(tx, learner.username, puzzleId);
       const key = { learnerId, puzzleId };
       const where = { learnerId_puzzleId: key };
       const current = await tx.puzzleReview.findUnique({ where });
       if ((current?.cycleId ?? null) !== requestCycleId) throw new TrainingError('stale_cycle');
       const attemptedAt = this.clock.now();
-      const next = schedule(current, outcome, attemptedAt);
+      const usage = await tx.puzzleHint.findUnique({
+        where: { learnerId_puzzleId_cycleKey: { ...key, cycleKey: requestCycleId ?? initialCycleKey } },
+      });
+      const hintLevel = usage?.highest ?? 0;
+      const next = schedule(current, outcome, attemptedAt, hintLevel);
       if (!next) throw new TrainingError('review_not_due');
       const cycleAfter = outcome === 'CORRECT' ? randomUUID() : current?.cycleId ?? randomUUID();
       const attempt = await tx.puzzleAttempt.create({
         data: {
-          ...key, idempotencyKey, requestCycleId, move, outcome, attemptedAt,
+          ...key, idempotencyKey, requestCycleId, move, outcome, attemptedAt, hintLevel,
           stageAfter: next.stage, cycleAfter, nextReviewAfter: next.nextReviewAt,
         },
         select: attemptFields,
       });
+      if (usage && requestCycleId === null && outcome !== 'CORRECT') {
+        // A first unsuccessful move allocates the public cycle UUID. Keep its existing hints.
+        await tx.puzzleHint.update({
+          where: { learnerId_puzzleId_cycleKey: { ...key, cycleKey: initialCycleKey } },
+          data: { cycleKey: cycleAfter },
+        });
+      }
       const data = { ...next, cycleId: cycleAfter };
       await tx.puzzleReview.upsert({ where, create: { ...key, ...data }, update: data });
       return response(attempt, submission);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+  }
+
+  solvedAttempt(learnerId: string, puzzleId: string, attemptId: string) {
+    return this.database.client.puzzleAttempt.findUnique({
+      where: { id: attemptId, learnerId, puzzleId, outcome: 'CORRECT' }, select: { hintLevel: true },
+    });
+  }
+
+  recordHint({ learnerId, puzzleId, cycleId }: ReviewCycle, level: HintLevel, signal: AbortSignal) {
+    return this.database.client.$transaction(async (tx) => {
+      const learner = await lockLearner(tx, learnerId);
+      await ensureEligible(tx, learner.username, puzzleId);
+      const key = { learnerId, puzzleId };
+      const where = { learnerId_puzzleId: key };
+      const current = await tx.puzzleReview.findUnique({ where });
+      if ((current?.cycleId ?? null) !== cycleId) throw new TrainingError('stale_cycle');
+      const now = this.clock.now();
+      const status = reviewStatus(current, now);
+      if (status === 'scheduled' || status === 'mastered') throw new TrainingError('review_not_due');
+      const identity = { ...key, cycleKey: cycleId ?? initialCycleKey };
+      const hintWhere = { learnerId_puzzleId_cycleKey: identity };
+      const prior = await tx.puzzleHint.findUnique({ where: hintWhere });
+      const field = hintTimestamp[level];
+      if (prior?.[field]) return prior.highest;
+      const highest = Math.max(prior?.highest ?? 0, level);
+      const data = { highest, [field]: now };
+      if (signal.aborted) throw new TrainingError('hint_cancelled');
+      await tx.puzzleHint.upsert({ where: hintWhere, create: { ...identity, ...data }, update: data });
+      if (level >= 2 && current && current.stage > 0) {
+        await tx.puzzleReview.update({ where, data: { stage: 0 } });
+      }
+      if (signal.aborted) throw new TrainingError('hint_cancelled');
+      return highest;
+    });
   }
 
   async queue(learner: { id: string; username: string }, now: Date, limit: number, cursor?: QueueCursor) {
@@ -147,10 +207,13 @@ export class TrainingRepository {
     const rows = await this.database.client.$queryRaw<QueueRow[]>`
       WITH queue AS (
         SELECT p.*, r."cycleId", coalesce(r.stage, 0) AS stage, r."nextReviewAt",
+          coalesce(h.highest, 0) AS "hintLevel",
           CASE WHEN r.id IS NULL THEN 1 ELSE 0 END AS "order",
           coalesce(r."nextReviewAt", 'epoch'::timestamptz) AS "dueAt"
         FROM (${eligible(learner.username)}) p
         LEFT JOIN "PuzzleReview" r ON r."puzzleId" = p.id AND r."learnerId" = ${learner.id}::uuid
+        LEFT JOIN "PuzzleHint" h ON h."puzzleId" = p.id AND h."learnerId" = ${learner.id}::uuid
+          AND h."cycleKey" = coalesce(r."cycleId", ${initialCycleKey}::uuid)
         WHERE r.id IS NULL OR r."nextReviewAt" <= ${now}::timestamptz
       )
       SELECT * FROM queue ${keyset} ORDER BY "order", "dueAt", id LIMIT ${limit + 1}`;
@@ -161,6 +224,7 @@ export class TrainingRepository {
     const [row] = await this.database.client.$queryRaw<{
       totalPuzzles: number; newPuzzles: number; duePuzzles: number; scheduledPuzzles: number;
       masteredPuzzles: number; totalAttempts: number; correctAttempts: number; incorrectAttempts: number;
+      correctUnassisted: number; correctAssisted: number; incorrectUnassisted: number; hintedCycles: number; hintRequests: number;
     }[]>`
       WITH inventory AS (
         SELECT count(*)::int AS "totalPuzzles",
@@ -173,13 +237,20 @@ export class TrainingRepository {
       ), attempts AS (
         SELECT count(*)::int AS "totalAttempts",
           count(*) FILTER (WHERE outcome = 'CORRECT')::int AS "correctAttempts",
+          count(*) FILTER (WHERE outcome = 'CORRECT' AND "hintLevel" = 0)::int AS "correctUnassisted",
+          count(*) FILTER (WHERE outcome = 'CORRECT' AND "hintLevel" > 0)::int AS "correctAssisted",
+          count(*) FILTER (WHERE outcome = 'INCORRECT' AND "hintLevel" = 0)::int AS "incorrectUnassisted",
           count(*) FILTER (WHERE outcome = 'INCORRECT')::int AS "incorrectAttempts"
         FROM "PuzzleAttempt" WHERE "learnerId" = ${learner.id}::uuid
+      ), hints AS (
+        SELECT count(*)::int AS "hintedCycles",
+          coalesce(sum(num_nonnulls("pieceAt", "moveAt", "explainedAt")), 0)::int AS "hintRequests"
+        FROM "PuzzleHint" WHERE "learnerId" = ${learner.id}::uuid
       )
-      SELECT * FROM inventory CROSS JOIN attempts`;
-    const graded = row.correctAttempts + row.incorrectAttempts;
+      SELECT * FROM inventory CROSS JOIN attempts CROSS JOIN hints`;
+    const graded = row.correctUnassisted + row.incorrectUnassisted;
     return { ...row, availablePuzzles: row.newPuzzles + row.duePuzzles,
-      accuracy: graded ? row.correctAttempts / graded : null };
+      accuracy: graded ? row.correctUnassisted / graded : null };
   }
 
   history(learnerId: string, limit: number, cursor?: HistoryCursor) {
@@ -193,7 +264,7 @@ export class TrainingRepository {
       },
       orderBy: [{ attemptedAt: 'desc' }, { id: 'desc' }], take: limit + 1,
       select: {
-        id: true, puzzleId: true, move: true, outcome: true, attemptedAt: true,
+        id: true, puzzleId: true, move: true, outcome: true, attemptedAt: true, hintLevel: true,
         stageAfter: true, nextReviewAfter: true,
         puzzle: { select: { color: true, mistake: { select: { ply: true, moveNumber: true, analysis: { select: { gameId: true } } } } } },
       },

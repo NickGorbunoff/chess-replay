@@ -5,6 +5,7 @@ import type { ChessboardOptions } from 'react-chessboard';
 type BoardProps = Pick<
   ChessboardOptions,
   | 'squareStyles'
+  | 'arrows'
   | 'onSquareClick'
   | 'onPieceDrop'
   | 'onPieceDrag'
@@ -14,9 +15,16 @@ type BoardProps = Pick<
   fen: string;
   orientation: 'white' | 'black';
   decorative?: boolean;
+  highlightedSquare?: string;
 };
 
-export function Board({ fen, orientation, decorative, ...interaction }: BoardProps) {
+export function Board({
+  fen,
+  orientation,
+  decorative,
+  highlightedSquare,
+  ...interaction
+}: BoardProps) {
   const id = useId();
   return (
     <div
@@ -25,6 +33,7 @@ export function Board({ fen, orientation, decorative, ...interaction }: BoardPro
       aria-label={decorative ? undefined : `Chessboard, ${orientation} at bottom`}
       aria-hidden={decorative || undefined}
       data-orientation={orientation}
+      data-highlighted-square={highlightedSquare}
     >
       <Chessboard
         options={{

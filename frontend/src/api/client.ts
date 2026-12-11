@@ -87,6 +87,18 @@ export const api = {
     ),
   trainingHistory: (learnerId: string, signal: AbortSignal, cursor?: string) =>
     request(trainingPage('/training/history', learnerId, cursor), contract.trainingHistory, signal),
+  trainingHint: (
+    puzzleId: string,
+    learnerId: string,
+    target: { level: contract.HintLevel; cycleId: string | null } | { level: 3; attemptId: string },
+    signal: AbortSignal,
+  ) =>
+    request(
+      `/training/puzzles/${encodeURIComponent(puzzleId)}/hints`,
+      contract.trainingHint,
+      signal,
+      { learnerId, ...target },
+    ),
   trainingAttempt: (
     body: {
       learnerId: string;

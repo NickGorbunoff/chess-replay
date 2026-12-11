@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import { ChessReplay } from '../app/app';
 import { moveUci, readPosition } from '../chess/position';
+import { ExplanationPanel } from '../features/training/explanation';
 import {
   analysis,
   analysisId,
@@ -13,6 +14,7 @@ import {
   gameId,
   generation,
   generationId,
+  mateExplanation,
   otherGameId,
   pgn,
   promotionFen,
@@ -441,6 +443,7 @@ it('retries the same failed submission, updates the cycle, and displays the save
         correct,
         outcome: correct ? 'CORRECT' : 'INCORRECT',
         attemptedAt: date,
+        hintLevel: 0,
         stage: correct ? 1 : 0,
         cycleId: correct ? freshCycle : trainingCycle,
         nextReviewAt: correct ? '2026-12-06T13:00:00.000Z' : date,
@@ -499,6 +502,7 @@ it('opens a game from attempt history at the position before the original mistak
               move: 'h5f7',
               outcome: 'CORRECT',
               attemptedAt: date,
+              hintLevel: 0,
               stageAfter: 1,
               nextReviewAfter: date,
             },
@@ -646,3 +650,151 @@ it(
     expect(await screen.findByText('Analysis running.')).toBeVisible();
   },
 );
+
+it('restores hint status on reload and reveals a Black promotion arrow only on request', async () => {
+  let highest = 0;
+  let fail = true;
+  const attempted: string[] = [];
+  function handler(url: URL, init?: RequestInit) {
+    if (url.pathname === '/api/learners') return trainingLearner;
+    if (url.pathname === '/api/training/progress') return trainingStats;
+    if (url.pathname === '/api/training/queue')
+      return {
+        puzzles: [
+          { ...dueTrainingPuzzle, hintLevel: highest, initialFen: '7k/8/8/8/8/8/p7/7K b - - 0 1' },
+        ],
+        nextCursor: null,
+      };
+    if (url.pathname.endsWith('/hints')) {
+      const body: unknown = JSON.parse(String(init?.body));
+      expect(body).toHaveProperty('cycleId', trainingCycle);
+      if (typeof body !== 'object' || body === null || !('level' in body))
+        throw new Error('Expected hint request');
+      if (body.level === 1) {
+        highest = 1;
+        return { level: 1, from: 'a2', hintLevel: 1 };
+      }
+      if (fail) {
+        fail = false;
+        return Response.json(
+          { code: 'database_error', message: 'Temporary outage' },
+          { status: 503 },
+        );
+      }
+      highest = 2;
+      return { level: 2, from: 'a2', to: 'a1', move: 'a2a1n', promotion: 'n', hintLevel: 2 };
+    }
+    if (url.pathname.endsWith('/attempts')) {
+      attempted.push(String(init?.body));
+      return {
+        id: trainingCycle,
+        correct: true,
+        outcome: 'CORRECT',
+        attemptedAt: date,
+        hintLevel: 2,
+        stage: 0,
+        cycleId: trainingCycle,
+        nextReviewAt: date,
+        status: 'scheduled',
+      };
+    }
+    throw new Error(`Unexpected endpoint ${url.pathname}`);
+  }
+  const first = start('/training', handler);
+  const initialBoard = await screen.findByRole('group', { name: 'Chessboard, black at bottom' });
+  expect(first.fetcher.mock.calls.every(([url]) => !url.endsWith('/hints'))).toBe(true);
+  const pieceHint = screen.getByRole('button', { name: 'Hint' });
+  await first.user.click(pieceHint);
+  expect(await screen.findByText('Look at the piece on a2.')).toBeVisible();
+  expect(initialBoard).toHaveAttribute('data-highlighted-square', 'a2');
+  expect(initialBoard.querySelector('marker')).toBeNull();
+  expect(pieceHint).toBeDisabled();
+  first.unmount();
+
+  const second = start('/training', handler);
+  const board = await screen.findByRole('group', { name: 'Chessboard, black at bottom' });
+  expect(screen.getByText('Assistance recorded · Level 1')).toBeVisible();
+  expect(board).not.toHaveAttribute('data-highlighted-square');
+  expect(screen.getByRole('button', { name: 'Hint' })).toBeEnabled();
+  expect(second.fetcher.mock.calls.every(([url]) => !url.endsWith('/hints'))).toBe(true);
+  const reveal = screen.getByRole('button', { name: 'Show best move' });
+  await second.user.click(reveal);
+  expect(await screen.findByText('Temporary outage')).toBeVisible();
+  expect(board.querySelector('marker')).toBeNull();
+  expect(reveal).toBeEnabled();
+  await second.user.click(reveal);
+  expect(await screen.findByText('Promote to Knight.')).toBeVisible();
+  expect(board.querySelector('marker[id$="-a2-a1"]')).toBeInTheDocument();
+  expect(reveal).toBeDisabled();
+  await second.user.click(screen.getByRole('button', { name: 'Play revealed move' }));
+  expect(await screen.findByText(/Correct! Assisted solution/)).toBeVisible();
+  expect(attempted).toHaveLength(1);
+  expect(JSON.parse(attempted[0])).toHaveProperty('move', 'a2a1n');
+  expect(coordinates(board, 'a1').querySelector('[data-piece="bN"]')).toBeVisible();
+  expect(board.querySelector('marker')).toBeNull();
+});
+
+it('requests the explanation for a solved attempt without revealing assistance beforehand', async () => {
+  const { user, fetcher } = start('/training', (url, init) => {
+    if (url.pathname === '/api/learners') return trainingLearner;
+    if (url.pathname === '/api/training/progress') return trainingStats;
+    if (url.pathname === '/api/training/queue')
+      return { puzzles: [newTrainingPuzzle], nextCursor: null };
+    if (url.pathname.endsWith('/attempts'))
+      return {
+        id: trainingCycle,
+        correct: true,
+        outcome: 'CORRECT',
+        attemptedAt: date,
+        hintLevel: 0,
+        stage: 1,
+        cycleId: trainingCycle,
+        nextReviewAt: date,
+        status: 'scheduled',
+      };
+    if (url.pathname.endsWith('/hints')) {
+      expect(JSON.parse(String(init?.body))).toEqual({
+        level: 3,
+        learnerId: trainingLearner.id,
+        attemptId: trainingCycle,
+      });
+      return { level: 3, explanation: mateExplanation, hintLevel: 0 };
+    }
+    throw new Error(`Unexpected endpoint ${url.pathname}`);
+  });
+  const board = await screen.findByRole('group', { name: 'Chessboard, white at bottom' });
+  const explanation = screen.getByRole('button', { name: 'Explain why' });
+  expect(explanation).toBeDisabled();
+  await user.click(coordinates(board, 'h5'));
+  await user.click(coordinates(board, 'f7'));
+  expect(await screen.findByText(/Correct! You found a strong move/)).toBeVisible();
+  expect(fetcher.mock.calls.every(([url]) => !url.endsWith('/hints'))).toBe(true);
+  await user.click(explanation);
+  expect(await screen.findByRole('heading', { name: 'Why this move?' })).toBeVisible();
+  expect(explanation).toBeDisabled();
+  expect(screen.getByText('Qxf7# captures a pawn and delivers checkmate.')).toBeVisible();
+  expect(screen.queryByText(/Assistance recorded/)).not.toBeInTheDocument();
+});
+
+it('shows played and recommended moves and their observations without a summary or pawn delta', () => {
+  render(
+    <ExplanationPanel
+      explanation={{
+        ...mateExplanation,
+        summary: 'Stockfish prefers the accepted alternative Nd2 to c4.',
+        played: { san: 'c4', uci: 'c2c4', evaluation: { kind: 'cp', value: -170, winning: null } },
+        solution: { san: 'Nd2', uci: 'b1d2', evaluation: { kind: 'cp', value: 30, winning: null } },
+        evaluation: 'From White’s perspective: -1.70 after c4; +0.30 after Nd2.',
+        improvementCp: 200,
+        observations: ['In the saved line after c4, dxc4 captures your pawn.'],
+        continuation: [{ san: 'Nd2', uci: 'b1d2' }],
+      }}
+      fen={puzzle.initialFen}
+      orientation="white"
+    />,
+  );
+  const panel = screen.getByRole('region', { name: 'Move explanation' });
+  expect(panel).toHaveTextContent('Played c4 · Recommended Nd2');
+  expect(panel).toHaveTextContent('In the saved line after c4, dxc4 captures your pawn.');
+  expect(panel).not.toHaveTextContent(/Stockfish prefers|Engine score change|pawns\./);
+});

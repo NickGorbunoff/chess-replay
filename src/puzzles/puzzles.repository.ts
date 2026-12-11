@@ -113,6 +113,20 @@ export class PuzzlesRepository {
     });
   }
 
+  hintContext(id: string) {
+    return this.database.client.puzzle.findUnique({
+      where: { id, status: 'READY', fingerprint: exerciseFingerprint },
+      select: {
+        initialFen: true, color: true, solution: true, playedMove: true, principalVariation: true,
+        mistake: { select: {
+          training: true, bestMove: true, bestEvaluation: true, playedEvaluation: true,
+          centipawnLoss: true, principalVariation: true,
+          analysis: { select: { engineVersion: true, settings: true } },
+        } },
+      },
+    });
+  }
+
   review(id: string) {
     return this.database.client.puzzle.findUnique({
       where: { id, status: 'REVIEW' }, select: { mistake: { select: {

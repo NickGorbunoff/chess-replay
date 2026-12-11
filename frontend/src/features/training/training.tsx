@@ -3,11 +3,12 @@ import type { CSSProperties, FormEvent } from 'react';
 import type { Move, Square } from 'chess.js';
 import { Link, useSearchParams } from 'react-router';
 import { ApiError, api, describeError } from '../../api/client';
-import type { Puzzle } from '../../api/contracts';
+import type { HintLevel, Puzzle, TrainingHint } from '../../api/contracts';
 import { useAction, useLoad } from '../../api/hooks';
 import { Empty, Loading, Notice, SelectPlayer } from '../../app/ui';
 import { Board } from '../../chess/board';
 import { moveUci, readPosition, square } from '../../chess/position';
+import { ExplanationPanel } from './explanation';
 import { ReviewExercise } from './review-exercise';
 import { newUuid, useLearner } from './learner';
 
@@ -133,12 +134,13 @@ function ScheduledSession({ learnerId, username }: { learnerId: string; username
     } else {
       content = (
         <PuzzlePlay
-          key={puzzle.id}
+          key={`${puzzle.id}:${puzzle.cycleId}`}
           puzzle={{ ...puzzle, playerUsername: username }}
           number={number}
           scheduled={{
             learnerId,
             cycleId: puzzle.cycleId,
+            hintLevel: puzzle.hintLevel,
             availability: puzzle.availability,
             refresh,
           }}
@@ -266,6 +268,7 @@ type BoardPuzzle = Pick<Puzzle, 'id' | 'initialFen' | 'color' | 'moveNumber' | '
 interface ScheduledPlay {
   learnerId: string;
   cycleId: string | null;
+  hintLevel: number;
   availability: 'new' | 'due';
   refresh: () => void;
 }
@@ -292,6 +295,11 @@ function PuzzlePlay({
   const [selected, setSelected] = useState<Square>();
   const [promotion, setPromotion] = useState<Move[]>([]);
   const [solvedFen, setSolvedFen] = useState<string>();
+  const [solvedAttempt, setSolvedAttempt] = useState<string>();
+  const [hintLevel, setHintLevel] = useState(scheduled?.hintLevel ?? 0);
+  const [hint, setHint] = useState<TrainingHint>();
+  const [requestingHint, setRequestingHint] = useState(false);
+  const [hintError, setHintError] = useState('');
   const [feedback, setFeedback] = useState<{ text: string; tone: 'error' | 'success' | 'info' }>();
   const [input, setInput] = useState('');
   const [retry, setRetry] = useState(false);
@@ -311,6 +319,7 @@ function PuzzlePlay({
   }
   const position = board;
   const locked = action.busy || Boolean(solvedFen) || retry || stale;
+  const shownHintLevel = hint?.level ?? 0;
   const canClearMove = !locked && Boolean(selected || promotion.length || feedback || input);
   const squareStyles: Record<string, CSSProperties> = {};
   if (selected && !solvedFen) {
@@ -324,13 +333,65 @@ function PuzzlePlay({
     }
   }
 
+  const revealedMove =
+    hint?.level === 2 ? hint.move : hint?.level === 3 ? hint.explanation.solution.uci : undefined;
+  const highlightedSquare = !solvedFen && hint?.level === 1 ? hint.from : undefined;
+  if (highlightedSquare) {
+    squareStyles[highlightedSquare] = {
+      ...squareStyles[highlightedSquare],
+      boxShadow: 'inset 0 0 0 4px #a66514',
+    };
+  }
+
+  function requestHint(level: HintLevel) {
+    if (!scheduled || action.busy || retry || stale || (solvedAttempt && level !== 3)) return;
+    setRequestingHint(true);
+    setHintError('');
+    action.run(
+      (signal) =>
+        api.trainingHint(
+          puzzle.id,
+          scheduled.learnerId,
+          solvedAttempt
+            ? { level: 3, attemptId: solvedAttempt }
+            : { level, cycleId: cycleId.current },
+          signal,
+        ),
+      (result) => {
+        setRequestingHint(false);
+        setHint(result);
+        setHintLevel(result.hintLevel);
+        setSelected(undefined);
+        setPromotion([]);
+      },
+      (error) => {
+        setRequestingHint(false);
+        setHintError(describeError(error));
+        if (error instanceof ApiError && ['stale_cycle', 'review_not_due'].includes(error.code))
+          setStale(true);
+      },
+    );
+  }
+
+  function playRevealed() {
+    if (!revealedMove) return;
+    const from = square(revealedMove.slice(0, 2));
+    const to = square(revealedMove.slice(2, 4));
+    if (from && to) propose(from, to, revealedMove[4]);
+  }
+
   function send(move: Move) {
     setPromotion([]);
     setSelected(undefined);
     setFeedback(undefined);
     setRetry(false);
 
-    function showOutcome(correct: boolean, outcome: string, nextReviewAt?: string | null) {
+    function showOutcome(
+      correct: boolean,
+      outcome: string,
+      nextReviewAt?: string | null,
+      assistance = 0,
+    ) {
       onCheck(correct);
       if (correct) setSolvedFen(move.after);
       if (outcome === 'unrated') {
@@ -344,7 +405,10 @@ function PuzzlePlay({
           : nextReviewAt === null
             ? ' Puzzle mastered.'
             : '';
-        setFeedback({ text: `Correct! You found a strong move.${next}`, tone: 'success' });
+        const solved = assistance
+          ? 'Correct! Assisted solution.'
+          : 'Correct! You found a strong move.';
+        setFeedback({ text: `${solved}${next}`, tone: 'success' });
       } else {
         setFeedback({
           text: 'That move is legal, but it does not solve this puzzle. Try again.',
@@ -406,7 +470,14 @@ function PuzzlePlay({
       (result) => {
         pending.current = null;
         cycleId.current = result.cycleId;
-        showOutcome(result.correct, result.outcome.toLowerCase(), result.nextReviewAt);
+        setHintLevel(result.hintLevel);
+        if (result.correct) setSolvedAttempt(result.id);
+        showOutcome(
+          result.correct,
+          result.outcome.toLowerCase(),
+          result.nextReviewAt,
+          result.hintLevel,
+        );
       },
       failed,
     );
@@ -467,6 +538,18 @@ function PuzzlePlay({
           fen={solvedFen ?? puzzle.initialFen}
           orientation={orientation}
           squareStyles={squareStyles}
+          highlightedSquare={highlightedSquare}
+          arrows={
+            !solvedFen && revealedMove
+              ? [
+                  {
+                    startSquare: revealedMove.slice(0, 2),
+                    endSquare: revealedMove.slice(2, 4),
+                    color: '#a66514',
+                  },
+                ]
+              : undefined
+          }
           canDragPiece={({ square: source }) => {
             const from = square(source);
             return (
@@ -557,7 +640,79 @@ function PuzzlePlay({
             </button>
           </fieldset>
         )}
-        {action.busy && <Loading>Checking your move…</Loading>}
+        {scheduled && (
+          <section aria-label="Puzzle assistance" className="puzzle-explanation">
+            {!solvedFen && (
+              <p className="muted">
+                A piece hint keeps your review stage. Revealing the move or explanation resets it.
+                An assisted solve schedules a new review tomorrow.
+              </p>
+            )}
+            {hintLevel > 0 && <p role="status">Assistance recorded · Level {hintLevel}</p>}
+            {highlightedSquare && <p>Look at the piece on {highlightedSquare}.</p>}
+            {!solvedFen && hint?.level === 2 && hint.promotion && (
+              <p>Promote to {promotionNames[hint.promotion]}.</p>
+            )}
+            <div className="board-controls">
+              {!solvedFen && (
+                <>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => requestHint(1)}
+                    disabled={locked || shownHintLevel >= 1}
+                  >
+                    Hint
+                  </button>
+                  <button
+                    type="button"
+                    className="button secondary"
+                    onClick={() => requestHint(2)}
+                    disabled={locked || hintLevel < 1 || shownHintLevel >= 2}
+                  >
+                    Show best move
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => requestHint(3)}
+                disabled={
+                  action.busy ||
+                  retry ||
+                  stale ||
+                  shownHintLevel >= 3 ||
+                  (!solvedAttempt && hintLevel < 2)
+                }
+              >
+                Explain why
+              </button>
+              {!solvedFen && revealedMove && (
+                <button
+                  type="button"
+                  className="button secondary"
+                  disabled={locked || Boolean(promotion.length)}
+                  onClick={playRevealed}
+                >
+                  Play revealed move
+                </button>
+              )}
+            </div>
+            {hintError && <Notice tone="error">{hintError}</Notice>}
+          </section>
+        )}
+        {hint?.level === 3 && (
+          <ExplanationPanel
+            key={hint.explanation.solution.uci}
+            explanation={hint.explanation}
+            fen={puzzle.initialFen}
+            orientation={orientation}
+          />
+        )}
+        {action.busy && (
+          <Loading>{requestingHint ? 'Loading assistance…' : 'Checking your move…'}</Loading>
+        )}
         {feedback && <Notice tone={feedback.tone}>{feedback.text}</Notice>}
         {retry && (
           <button

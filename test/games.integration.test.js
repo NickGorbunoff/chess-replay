@@ -21,6 +21,7 @@ import { jobId } from '../dist/background/job.js';
 import { PythonAnalyzer } from '../dist/analysis/python-analyzer.js';
 import { AppModule } from '../dist/app.module.js';
 import { DatabaseService } from '../dist/database/database.service.js';
+import { explanationProvider } from '../dist/explanations/explanation-provider.js';
 import { GamesRepository } from '../dist/games/games.repository.js';
 import { PuzzlesRepository } from '../dist/puzzles/puzzles.repository.js';
 import { TrainingClock } from '../dist/training/training-clock.js';
@@ -1638,4 +1639,188 @@ test('enforces the worker deadline and aborts active work before marking it fail
     await stopWorker();
     await startWorker();
   }
+});
+
+function trainingHint(learnerId, puzzleId, level, target = { cycleId: null }, status = 200) {
+  return puzzlePost(`/training/puzzles/${puzzleId}/hints`, { learnerId, level, ...target }, status);
+}
+
+test('discloses hints progressively, preserves assistance through wrong moves and reload, and starts an independent cycle', async (t) => {
+  const setTime = trainingTime(t);
+  const { white } = await trainingPuzzleFixture(t, 'progressive-hints');
+  const profile = await learner();
+  const moves = t.mock.method(analyzer, 'puzzle', async () => ({ version: 1, legal: true }));
+  assert.deepEqual(await trainingHint(profile.id, white, 1), { level: 1, from: 'h5', hintLevel: 1 });
+  setTime('2027-01-01T00:00:00Z');
+  assert.deepEqual(await trainingHint(profile.id, white, 1), { level: 1, from: 'h5', hintLevel: 1 });
+  const firstUsage = await client.puzzleHint.findFirstOrThrow({ where: { learnerId: profile.id, puzzleId: white } });
+  assert.equal(firstUsage.pieceAt.toISOString(), '2026-12-31T23:59:00.000Z');
+  assert.equal(moves.mock.callCount(), 0);
+
+  const wrong = await trainingSubmit(profile.id, white, { move: 'h5h3' });
+  assert.equal(wrong.hintLevel, 1);
+  const queued = (await trainingGet('queue', profile.id, { limit: '1' })).puzzles[0];
+  assert.equal(queued.id, white);
+  assert.equal(queued.hintLevel, 1);
+  assert.equal(queued.cycleId, wrong.cycleId);
+  for (const field of ['solution', 'from', 'move', 'to', 'explanation']) assert.equal(field in queued, false);
+  assert.equal((await trainingHint(profile.id, white, 1, { cycleId: null }, 409)).code, 'stale_cycle');
+  const solved = await trainingSubmit(profile.id, white, { cycleId: wrong.cycleId });
+  assert.equal(solved.hintLevel, 1);
+  assert.equal(solved.stage, 0);
+  assert.equal(solved.nextReviewAt, '2027-01-02T00:00:00.000Z');
+  assert.equal((await trainingSubmit(profile.id, white, { cycleId: solved.cycleId }, 409)).code, 'review_not_due');
+  assert.equal((await trainingGet('progress', profile.id)).accuracy, null);
+
+  setTime(solved.nextReviewAt);
+  const restarted = (await trainingGet('queue', profile.id, { limit: '1' })).puzzles[0];
+  assert.equal(restarted.hintLevel, 0);
+  const independent = await trainingSubmit(profile.id, white, { cycleId: restarted.cycleId });
+  assert.equal(independent.hintLevel, 0);
+  assert.equal(independent.stage, 1);
+  const progress = await trainingGet('progress', profile.id);
+  assert.equal(progress.correctUnassisted, 1);
+  assert.equal(progress.correctAssisted, 1);
+  assert.equal(progress.incorrectAttempts, 1);
+  assert.equal(progress.incorrectUnassisted, 0);
+  assert.equal(progress.hintedCycles, 1);
+  assert.equal(progress.hintRequests, 1);
+  assert.equal(progress.accuracy, 1);
+});
+
+test('level 2 resets a raised stage immediately and never invokes the analyzer', async (t) => {
+  const setTime = trainingTime(t);
+  const { white } = await trainingPuzzleFixture(t, 'reveal-move');
+  const profile = await learner();
+  const completed = await trainingSubmit(profile.id, white);
+  assert.equal(completed.stage, 1);
+  setTime(completed.nextReviewAt);
+  const checker = t.mock.method(analyzer, 'puzzle', async () => ({ version: 1, legal: true }));
+  const hints = await Promise.all(Array.from({ length: 3 }, () =>
+    trainingHint(profile.id, white, 2, { cycleId: completed.cycleId })));
+  assert.deepEqual(hints, Array(3).fill({ level: 2, move: 'h5f7', from: 'h5', to: 'f7', promotion: null, hintLevel: 2 }));
+  assert.equal(checker.mock.callCount(), 0);
+  const queue = await trainingGet('queue', profile.id, { limit: '1' });
+  assert.equal(queue.puzzles[0].stage, 0);
+  assert.equal(queue.puzzles[0].hintLevel, 2);
+  assert.equal((await trainingGet('progress', profile.id)).hintRequests, 1);
+});
+
+test('uses the stored promotion and one canonical accepted move even with multiple answers', async (t) => {
+  const original = {
+    ...whitePuzzleCandidate, ply: 1, moveNumber: 1,
+    fen: '7k/P7/8/8/8/8/8/K7 w - - 0 1',
+    playedMove: 'a7a8n', bestMove: 'a7a8q', principalVariation: ['a7a8q'],
+  };
+  const supported = assessment(original, ['a7a8r', 'a7a8q']);
+  supported.training.lines.push({
+    move: 'a7a8r', variation: ['a7a8r'], evaluation: original.bestEvaluation,
+  });
+  const { analysis } = await puzzleAnalysis(t, 'hint-promotion', [supported]);
+  const { puzzleIds: [id] } = await generatePuzzles(analysis.id);
+  const profile = await learner();
+  const hint = await trainingHint(profile.id, id, 2);
+  assert.deepEqual(hint, { level: 2, from: 'a7', to: 'a8', move: 'a7a8q', promotion: 'q', hintLevel: 2 });
+  const checked = await trainingSubmit(profile.id, id, { move: 'a7a8r' });
+  assert.ok(checked.correct);
+  assert.equal(checked.hintLevel, 2);
+});
+
+test('explains saved moves with real python-chess and never downgrades an independently solved attempt', async (t) => {
+  const setTime = trainingTime(t);
+  const { white, black } = await trainingPuzzleFixture(t, 'explain-saved-facts');
+  const python = PythonAnalyzer.prototype.puzzle.bind(analyzer);
+  t.mock.method(analyzer, 'puzzle', python);
+  const profile = await learner();
+  const solved = await trainingSubmit(profile.id, white);
+  const after = await trainingHint(profile.id, white, 3, { attemptId: solved.id });
+  assert.equal(after.hintLevel, 0);
+  assert.equal(after.explanation.solution.san, 'Qxf7#');
+  assert.equal(after.explanation.played.san, 'Qh3');
+  assert.equal((await trainingGet('progress', profile.id)).hintedCycles, 0);
+  assert.equal((await trainingGet('history', profile.id)).attempts[0].hintLevel, 0);
+  const other = await learner('river_bishop');
+  assert.equal((await trainingHint(other.id, black, 3, { attemptId: solved.id }, 404)).code, 'attempt_not_found');
+  const blackHint = await trainingHint(other.id, black, 3);
+  assert.equal(blackHint.hintLevel, 3);
+  assert.equal(blackHint.explanation.perspective, 'BLACK');
+  assert.equal(blackHint.explanation.solution.san, 'g6');
+  assert.match(blackHint.explanation.evaluation, /Black’s perspective.*forced mate in 1/);
+  setTime(solved.nextReviewAt);
+  const revealing = await trainingHint(profile.id, white, 3, { cycleId: solved.cycleId });
+  assert.equal(revealing.hintLevel, 3);
+  const assisted = await trainingSubmit(profile.id, white, { cycleId: solved.cycleId });
+  assert.equal(assisted.hintLevel, 3);
+  assert.equal(assisted.stage, 0);
+});
+
+test('failed or concurrently superseded explanations do not record assistance', async (t) => {
+  const { white } = await trainingPuzzleFixture(t, 'failed-hints');
+  const profile = await learner();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let timeout = true;
+  const python = PythonAnalyzer.prototype.puzzle.bind(analyzer);
+  t.mock.method(analyzer, 'puzzle', async (input, signal) => {
+    if (input.operation === 'explain_facts' && timeout) throw new AnalyzerError('analyzer_timeout');
+    return python(input, signal);
+  });
+  assert.equal((await trainingHint(profile.id, white, 3, { cycleId: null }, 504)).code, 'analyzer_timeout');
+  assert.equal((await trainingGet('progress', profile.id)).hintRequests, 0);
+  timeout = false;
+  const provider = app.get(explanationProvider);
+  const explain = provider.explain.bind(provider);
+  t.mock.method(provider, 'explain', async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return explain(...args);
+  });
+  const pending = trainingHint(profile.id, white, 3, { cycleId: null }, 409);
+  try {
+    await Promise.race([entered.promise, delay(2_000, undefined, { ref: false }).then(() => assert.fail('Explanation never started'))]);
+    const solved = await trainingSubmit(profile.id, white);
+    assert.equal(solved.hintLevel, 0);
+    assert.equal(solved.stage, 1);
+  } finally {
+    release.resolve();
+    assert.equal((await pending).code, 'stale_cycle');
+  }
+  assert.equal((await trainingGet('progress', profile.id)).hintRequests, 0);
+});
+
+test('upgrading a database with training history preserves past attempts as independent', async (t) => {
+  const prior = await previousSchema(t);
+  for (const migration of ['20261205000000_chesscom_game_urls', '20261205010000_add_puzzles',
+    '20261206000000_add_training_assessments', '20261207000000_add_training_progress',
+    '20261209000000_background_operations']) {
+    await prior.query(readFileSync(new URL(`${migration}/migration.sql`, migrations), 'utf8'));
+  }
+  const gameId = await seedPreviousGame(prior, 'fixture', 'old-hints-game', 'https://example.test/old');
+  const analysisId = randomUUID();
+  await prior.query(`INSERT INTO "Analysis" ("id", "gameId", "scope", "fingerprint", "status",
+      "contractVersion", "settings", "startedAt", "attemptId", "leaseUntil")
+    VALUES ($1, $2, 'WHITE', 'old-hints-analysis', 'COMPLETED', 2, '{}', NOW(), $3, NOW())`,
+  [analysisId, gameId, randomUUID()]);
+  const { fen, ply, moveNumber, playedMove, bestMove, bestEvaluation, playedEvaluation, principalVariation } = whitePuzzleCandidate;
+  const mistakeId = randomUUID();
+  await prior.query(`INSERT INTO "Mistake" ("id","analysisId","ply","moveNumber","color","fen","playedMove",
+      "bestMove","bestEvaluation","playedEvaluation","principalVariation")
+    VALUES ($1,$2,$3,$4,'WHITE',$5,$6,$7,$8,$9,$10)`,
+  [mistakeId, analysisId, ply, moveNumber, fen, playedMove, bestMove, bestEvaluation, playedEvaluation, principalVariation]);
+  const puzzleId = randomUUID();
+  await prior.query(`INSERT INTO "Puzzle" ("id","mistakeId","fingerprint","status","initialFen",
+      "color","playedMove","solution","settings","engineVersion","attemptId","leaseUntil")
+    VALUES ($1,$2,'training-exercise-v1','READY',$3,'WHITE',$4,$5,'{}','Stockfish fixture',$6,NOW())`,
+  [puzzleId, mistakeId, fen, playedMove, bestMove, randomUUID()]);
+  const learnerId = randomUUID();
+  await prior.query(`INSERT INTO "Learner" ("id","browserId","username","updatedAt")
+    VALUES ($1,$2,'maple_knight',NOW())`, [learnerId, randomUUID()]);
+  await prior.query(`INSERT INTO "PuzzleAttempt" ("id","learnerId","puzzleId","idempotencyKey","move","outcome",
+      "attemptedAt","stageAfter","cycleAfter","nextReviewAfter")
+    VALUES ($1,$2,$3,$4,$5,'CORRECT',NOW(),1,$6,NOW() + INTERVAL '1 day')`,
+  [randomUUID(), learnerId, puzzleId, randomUUID(), bestMove, randomUUID()]);
+  const [before] = (await prior.query('SELECT * FROM "PuzzleAttempt"')).rows;
+  await prior.query(readFileSync(new URL('20261211000000_training_hints/migration.sql', migrations), 'utf8'));
+  assert.deepEqual((await prior.query('SELECT * FROM "PuzzleAttempt"')).rows, [{ ...before, hintLevel: 0 }]);
+  assert.equal((await prior.query('SELECT * FROM "PuzzleHint"')).rowCount, 0);
 });
