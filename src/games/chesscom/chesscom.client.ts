@@ -24,7 +24,11 @@ export type ChessComErrorCode =
   | 'network_error';
 
 export class ChessComError extends Error {
-  constructor(readonly code: ChessComErrorCode, message: string, options?: ErrorOptions) {
+  constructor(
+    readonly code: ChessComErrorCode,
+    message: string,
+    options?: ErrorOptions,
+  ) {
     super(message, options);
     this.name = 'ChessComError';
   }
@@ -71,8 +75,14 @@ function invalidResponse(message: string, cause?: unknown): ChessComError {
 
 function canonicalGameUrl(value: unknown): string | undefined {
   const url = typeof value === 'string' ? URL.parse(value) : null;
-  if (!url || !['https:', 'http:'].includes(url.protocol) || url.username ||
-      url.password || url.port || !['www.chess.com', 'chess.com'].includes(url.hostname)) {
+  if (
+    !url ||
+    !['https:', 'http:'].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    url.port ||
+    !['www.chess.com', 'chess.com'].includes(url.hostname)
+  ) {
     return undefined;
   }
 
@@ -81,59 +91,76 @@ function canonicalGameUrl(value: unknown): string | undefined {
 }
 
 function parseGame(value: unknown, index: number): ChessComArchivedGame {
-  const invalidGame = () => invalidResponse(`Chess.com monthly archive has an invalid game at index ${index}`);
+  const invalidGame = () =>
+    invalidResponse(`Chess.com monthly archive has an invalid game at index ${index}`);
   if (!isRecord(value)) throw invalidGame();
 
   const { uuid, pgn, rules, time_class, end_time, white, black } = value;
   const url = canonicalGameUrl(value.url);
   const whiteUsername = normalizeChessComUsername(isRecord(white) ? white.username : undefined);
   const blackUsername = normalizeChessComUsername(isRecord(black) ? black.username : undefined);
-  if (!url || !whiteUsername || !blackUsername ||
-      typeof rules !== 'string' || !rules.trim() ||
-      typeof time_class !== 'string' || !time_class.trim() ||
-      (end_time != null && (typeof end_time !== 'number' || !Number.isSafeInteger(end_time) ||
-        end_time < 0 || !Number.isFinite(new Date(end_time * 1000).getTime()))) ||
-      (pgn != null && typeof pgn !== 'string') ||
-      (uuid != null && (typeof uuid !== 'string' || !uuidPattern.test(uuid)))) {
+  if (
+    !url ||
+    !whiteUsername ||
+    !blackUsername ||
+    typeof rules !== 'string' ||
+    !rules.trim() ||
+    typeof time_class !== 'string' ||
+    !time_class.trim() ||
+    (end_time != null &&
+      (typeof end_time !== 'number' ||
+        !Number.isSafeInteger(end_time) ||
+        end_time < 0 ||
+        !Number.isFinite(new Date(end_time * 1000).getTime()))) ||
+    (pgn != null && typeof pgn !== 'string') ||
+    (uuid != null && (typeof uuid !== 'string' || !uuidPattern.test(uuid)))
+  ) {
     throw invalidGame();
   }
 
   return {
     url,
-    uuid: uuid?.toLowerCase(),
-    pgn: pgn ?? undefined,
+    ...(uuid != null && { uuid: uuid.toLowerCase() }),
+    ...(pgn != null && { pgn }),
     rules,
     time_class,
-    end_time: end_time ?? undefined,
+    ...(end_time != null && { end_time }),
     white: { username: whiteUsername },
     black: { username: blackUsername },
   };
 }
 
 function hasCompletedResult(pgn: string): boolean {
-  let declaredResult: string | undefined;
-  let consistent = true;
+  const declaredResults = new Set<string>();
   // Strip PGN tags and comments to inspect only the terminal movetext marker.
-  const movetext = pgn.replace(
-    /\[([a-zA-Z0-9_]+)[ \t]+"((?:[^"\\\r\n]|\\.)*)"[ \t]*\]|\{[^}]*\}|;[^\r\n]*|^%[^\r\n]*/gm,
-    (_, tag: string | undefined, value: string | undefined) => {
-      if (tag === 'Result') {
-        consistent &&= declaredResult === undefined || declaredResult === value;
-        declaredResult = value;
-      }
-      return ' ';
-    },
-  ).trim();
+  const movetext = pgn
+    .replace(
+      /\[([a-zA-Z0-9_]+)[ \t]+"((?:[^"\\\r\n]|\\.)*)"[ \t]*\]|\{[^}]*\}|;[^\r\n]*|^%[^\r\n]*/gm,
+      (_, tag: string | undefined, value: string | undefined) => {
+        if (tag === 'Result' && value !== undefined) declaredResults.add(value);
+        return ' ';
+      },
+    )
+    .trim();
   const result = /\s(1-0|0-1|1\/2-1\/2)$/.exec(movetext)?.[1];
-  return consistent && result !== undefined && !movetext.includes('{') &&
-    (declaredResult === undefined || declaredResult === result);
+  return (
+    result !== undefined &&
+    !movetext.includes('{') &&
+    (declaredResults.size === 0 || (declaredResults.size === 1 && declaredResults.has(result)))
+  );
 }
 
 function toEligibleGame(game: ChessComArchivedGame, player: string): NewGame | undefined {
   const { pgn, white, black, end_time: endedAt } = game;
-  if (game.rules !== 'chess' || !eligibleTimeClasses.has(game.time_class) || !endedAt ||
-      !pgn || !hasCompletedResult(pgn) ||
-      (white.username !== player && black.username !== player)) return undefined;
+  if (
+    game.rules !== 'chess' ||
+    !eligibleTimeClasses.has(game.time_class) ||
+    !endedAt ||
+    !pgn ||
+    !hasCompletedResult(pgn) ||
+    (white.username !== player && black.username !== player)
+  )
+    return undefined;
 
   return {
     provider: 'chess.com',
@@ -153,7 +180,10 @@ export class ChessComClient {
   private readonly maxArchives: number;
   private requestQueue = Promise.resolve();
 
-  constructor(options: ChessComClientOptions, private readonly fetcher: typeof fetch = globalThis.fetch) {
+  constructor(
+    options: ChessComClientOptions,
+    private readonly fetcher: typeof fetch = globalThis.fetch,
+  ) {
     if (!options.userAgent.trim()) throw new RangeError('Chess.com User-Agent is required');
     this.headers = new Headers({ 'User-Agent': options.userAgent, Accept: 'application/json' });
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5_000;
@@ -166,12 +196,17 @@ export class ChessComClient {
       maxArchives: this.maxArchives,
     })) {
       if (!Number.isInteger(value) || value < 1 || value > 2_147_483_647) {
-        throw new RangeError(`Chess.com ${name} must be a positive integer no greater than 2147483647`);
+        throw new RangeError(
+          `Chess.com ${name} must be a positive integer no greater than 2147483647`,
+        );
       }
     }
   }
 
-  async getArchiveMonths(username: string, deadline = AbortSignal.timeout(this.deadlineMs)): Promise<string[]> {
+  async getArchiveMonths(
+    username: string,
+    deadline = AbortSignal.timeout(this.deadlineMs),
+  ): Promise<string[]> {
     const path = playerPath(username);
     const payload = await this.requestJson(`${path}/archives`, deadline, true);
     if (!isRecord(payload) || !Array.isArray(payload.archives)) {
@@ -182,8 +217,17 @@ export class ChessComClient {
     for (const entry of payload.archives) {
       const url = typeof entry === 'string' ? URL.parse(entry) : null;
       const month = url?.pathname.slice(path.length + 1);
-      if (!url || url.origin !== apiOrigin || url.username || url.password || url.search || url.hash ||
-          !url.pathname.toLowerCase().startsWith(`${path}/`) || !month || !monthPattern.test(month)) {
+      if (
+        !url ||
+        url.origin !== apiOrigin ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash ||
+        !url.pathname.toLowerCase().startsWith(`${path}/`) ||
+        !month ||
+        !monthPattern.test(month)
+      ) {
         throw invalidResponse('Chess.com archive index contains an invalid monthly archive URL');
       }
       months.add(month);
@@ -205,7 +249,10 @@ export class ChessComClient {
   }
 
   async findLatestEligibleGame(username: string): Promise<LatestGameResult> {
-    const { games: [game], scanStatus } = await this.findRecentEligibleGames(username, 1);
+    const {
+      games: [game],
+      scanStatus,
+    } = await this.findRecentEligibleGames(username, 1);
     if (game) return { kind: 'found', game };
     if (scanStatus === 'deadline_reached') {
       throw new ChessComError('request_timeout', 'Chess.com overall deadline exceeded');
@@ -232,7 +279,11 @@ export class ChessComClient {
       try {
         archive = await this.getMonthlyGames(player, month, deadline);
       } catch (error) {
-        if (deadline.aborted && error instanceof ChessComError && error.code === 'request_timeout') {
+        if (
+          deadline.aborted &&
+          error instanceof ChessComError &&
+          error.code === 'request_timeout'
+        ) {
           return { games, scanStatus: 'deadline_reached' };
         }
         throw error;
@@ -259,8 +310,11 @@ export class ChessComClient {
       for (const game of candidates) {
         const sameUrl = games.find((selected) => selected.sourceUrl === game.sourceUrl);
         const sameId = games.find((selected) => selected.externalGameId === game.externalGameId);
-        if (sameUrl && sameUrl.externalGameId !== game.externalGameId &&
-            !game.externalGameId.startsWith('url:')) {
+        if (
+          sameUrl &&
+          sameUrl.externalGameId !== game.externalGameId &&
+          !game.externalGameId.startsWith('url:')
+        ) {
           if (!sameUrl.externalGameId.startsWith('url:')) {
             throw invalidResponse('Chess.com returned conflicting UUIDs for one game URL');
           }
@@ -272,15 +326,24 @@ export class ChessComClient {
       }
     }
 
-    return { games, scanStatus: months.length > this.maxArchives ? 'archive_limit_reached' : 'complete' };
+    return {
+      games,
+      scanStatus: months.length > this.maxArchives ? 'archive_limit_reached' : 'complete',
+    };
   }
 
-  private async requestJson(path: string, deadline: AbortSignal, isArchiveIndex = false): Promise<unknown> {
+  private async requestJson(
+    path: string,
+    deadline: AbortSignal,
+    isArchiveIndex = false,
+  ): Promise<unknown> {
     const request = this.requestQueue.then(() => this.fetchJson(path, deadline, isArchiveIndex));
-    this.requestQueue = request.then(() => {}, () => {});
+    // Keep the sequencing gate usable. The caller still receives this request's rejection.
+    this.requestQueue = Promise.allSettled([request]).then(() => undefined);
 
     // The operation can expire while queued. The queued job checks the same signal before fetching.
-    const deadlineError = () => new ChessComError('request_timeout', 'Chess.com overall deadline exceeded');
+    const deadlineError = () =>
+      new ChessComError('request_timeout', 'Chess.com overall deadline exceeded');
     let subscription: ReturnType<typeof addAbortListener> | undefined;
     const expiration = new Promise<never>((_, reject) => {
       subscription = addAbortListener(deadline, () => reject(deadlineError()));
@@ -292,7 +355,11 @@ export class ChessComClient {
     }
   }
 
-  private async fetchJson(path: string, deadline: AbortSignal, isArchiveIndex: boolean): Promise<unknown> {
+  private async fetchJson(
+    path: string,
+    deadline: AbortSignal,
+    isArchiveIndex: boolean,
+  ): Promise<unknown> {
     const requestTimeout = AbortSignal.timeout(this.requestTimeoutMs);
     const signal = AbortSignal.any([deadline, requestTimeout]);
     try {
@@ -305,14 +372,25 @@ export class ChessComClient {
       signal.throwIfAborted();
 
       if (!response.ok) {
-        void response.body?.cancel().catch(() => {});
+        // Keep the HTTP classification even if discarding the body fails.
+        const cause = await response.body?.cancel().catch((error: unknown) => error);
         const { status } = response;
         if (status === 404 && isArchiveIndex) {
-          throw new ChessComError('player_not_found', 'Chess.com player archive index was not found');
+          throw new ChessComError(
+            'player_not_found',
+            'Chess.com player archive index was not found',
+            { cause },
+          );
         }
-        if (status === 429) throw new ChessComError('rate_limited', 'Chess.com rate limit reached');
-        if (status >= 500) throw new ChessComError('upstream_server_error', `Chess.com returned HTTP ${status}`);
-        throw new ChessComError('upstream_http_error', `Chess.com returned HTTP ${status}`);
+        if (status === 429)
+          throw new ChessComError('rate_limited', 'Chess.com rate limit reached', { cause });
+        if (status >= 500)
+          throw new ChessComError('upstream_server_error', `Chess.com returned HTTP ${status}`, {
+            cause,
+          });
+        throw new ChessComError('upstream_http_error', `Chess.com returned HTTP ${status}`, {
+          cause,
+        });
       }
 
       const payload: unknown = await response.json();
@@ -320,12 +398,17 @@ export class ChessComClient {
       return payload;
     } catch (error) {
       if (signal.aborted) {
-        const message = deadline.aborted ? 'Chess.com overall deadline exceeded' : 'Chess.com request timed out';
+        const message = deadline.aborted
+          ? 'Chess.com overall deadline exceeded'
+          : 'Chess.com request timed out';
         throw new ChessComError('request_timeout', message, { cause: error });
       }
       if (error instanceof ChessComError) throw error;
-      if (error instanceof SyntaxError) throw invalidResponse('Chess.com returned invalid JSON', error);
-      throw new ChessComError('network_error', 'Could not complete the Chess.com request', { cause: error });
+      if (error instanceof SyntaxError)
+        throw invalidResponse('Chess.com returned invalid JSON', error);
+      throw new ChessComError('network_error', 'Could not complete the Chess.com request', {
+        cause: error,
+      });
     }
   }
 }

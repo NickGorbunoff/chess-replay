@@ -64,6 +64,11 @@ export function useAction() {
           request.current = null;
           setBusy(false);
         }
+      })
+      .catch((error: unknown) => {
+        console.error('ChessReplay action callback failed', {
+          errorType: error instanceof Error ? error.name : 'unknown',
+        });
       });
   }
   return { busy, run };

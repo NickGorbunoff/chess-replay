@@ -17,14 +17,23 @@ export function reviewStatus(state: ReviewState | null, now: Date) {
   return state.nextReviewAt <= now ? 'due' : 'scheduled';
 }
 
-export function schedule(state: ReviewState | null, outcome: Outcome, now: Date, hintLevel = 0): ReviewState | null {
+export function schedule(
+  state: ReviewState | null,
+  outcome: Outcome,
+  now: Date,
+  hintLevel = 0,
+): ReviewState | null {
   const status = reviewStatus(state, now);
   if (status === 'mastered' || status === 'scheduled') return null;
   const current = state ?? { stage: 0, nextReviewAt: now, lastReviewedAt: null };
   if (outcome === 'UNRATED') return current;
   if (outcome === 'INCORRECT') return { stage: 0, nextReviewAt: now, lastReviewedAt: now };
   if (hintLevel > 0) {
-    return { stage: hintLevel === 1 ? current.stage : 0, nextReviewAt: new Date(+now + dayMs), lastReviewedAt: now };
+    return {
+      stage: hintLevel === 1 ? current.stage : 0,
+      nextReviewAt: new Date(+now + dayMs),
+      lastReviewedAt: now,
+    };
   }
   const interval = intervals[current.stage];
   return {

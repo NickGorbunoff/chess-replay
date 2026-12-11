@@ -12,7 +12,10 @@ interface ImportSummary {
 }
 
 export class ImportPersistenceError extends Error {
-  constructor(readonly progress: ImportSummary, cause: unknown) {
+  constructor(
+    readonly progress: ImportSummary,
+    cause: unknown,
+  ) {
     super('Could not persist a selected game', { cause });
   }
 }

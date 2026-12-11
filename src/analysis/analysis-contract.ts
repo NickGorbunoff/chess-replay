@@ -136,6 +136,7 @@ export function isUciMove(value: unknown): value is string {
 function validFen(value: unknown, color: PlayerColor, moveNumber: number): value is string {
   if (typeof value !== 'string' || value.length > 128) return false;
   const [board, turn, castling, ep, halfmoves, fullmoves, ...extra] = value.split(' ');
+  if (board === undefined || ep === undefined || halfmoves === undefined || fullmoves === undefined) return false;
   const ranks = board.split('/');
   return extra.length === 0 && ranks.length === 8 &&
     ranks.every((rank) => /^[prnbqkPRNBQK1-8]+$/.test(rank) &&
@@ -195,11 +196,15 @@ export function parseAnalyzerOutput(text: string, scope: AnalysisScope, settings
         JSON.stringify(readSettings(payload.settings, false)) !== JSON.stringify(settings)) return invalidOutput();
 
     const mistakes = payload.mistakes.map((value: unknown) => readCandidate(value, scope, settings));
-    if (mistakes.some((mistake, index) => index > 0 && mistakes[index - 1].ply >= mistake.ply)) {
+    if (mistakes.some((mistake, index) => {
+      const previous = mistakes[index - 1];
+      return previous !== undefined && previous.ply >= mistake.ply;
+    })) {
       return invalidOutput();
     }
     return { engineVersion: payload.engine_version, positions: payload.analyzed_positions, mistakes };
-  } catch {
-    return invalidOutput();
+  } catch (error) {
+    if (error instanceof AnalyzerError) throw error;
+    throw new AnalyzerError('invalid_analyzer_output', { cause: error });
   }
 }

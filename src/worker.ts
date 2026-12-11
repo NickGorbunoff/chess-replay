@@ -19,16 +19,22 @@ async function main() {
   function shutdown() {
     if (closing) return;
     closing = true;
-    worker.stop().finally(() => app.close()).catch(() => {
-      Logger.error('Background worker shutdown failed');
-      process.exitCode = 1;
-    });
+    worker
+      .stop()
+      .finally(() => app.close())
+      .catch(() => {
+        Logger.error('Background worker shutdown failed');
+        process.exitCode = 1;
+      });
   }
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
 }
 
 main().catch((error: unknown) => {
-  Logger.error({ event: 'worker_start_failed', errorType: error instanceof Error ? error.name : 'unknown' });
+  Logger.error({
+    event: 'worker_start_failed',
+    errorType: error instanceof Error ? error.name : 'unknown',
+  });
   process.exitCode = 1;
 });

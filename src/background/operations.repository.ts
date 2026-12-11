@@ -5,21 +5,40 @@ import type { BackgroundOperation, OperationKind, Prisma } from '../generated/pr
 import { canRetry, type Delivery } from './job.js';
 
 const pending = ['QUEUED', 'RETRYING'] satisfies BackgroundOperation['status'][];
-const execution = { analysis: { include: { game: { select: { pgn: true } } } } } satisfies Prisma.BackgroundOperationInclude;
-const generation = { items: { orderBy: { ply: 'asc' } } } satisfies Prisma.BackgroundOperationInclude;
+const execution = {
+  analysis: { include: { game: { select: { pgn: true } } } },
+} satisfies Prisma.BackgroundOperationInclude;
+const generation = {
+  items: { orderBy: { ply: 'asc' } },
+} satisfies Prisma.BackgroundOperationInclude;
 type Generation = Prisma.BackgroundOperationGetPayload<{ include: typeof generation }>;
 
-export function generationStatus({ items, owner: _owner, leaseUntil: _lease, revision: _revision,
-  dispatchAt: _dispatch, delivery: _delivery, lastPly: _last, kind: _kind, ...record }: Generation) {
-  const rejections = items.flatMap((item) => item.outcome === 'REJECTED' ? [{ ply: item.ply, reason: item.reason }] : []);
+export function generationStatus({ items, ...record }: Generation) {
+  const rejections = items.flatMap((item) =>
+    item.outcome === 'REJECTED' ? [{ ply: item.ply, reason: item.reason }] : [],
+  );
   return {
-    ...record, retryable: record.status === 'FAILED' && canRetry(record.failureCode),
-    processedCount: items.length, rejectedCount: rejections.length, rejections,
+    id: record.id,
+    analysisId: record.analysisId,
+    status: record.status,
+    afterPly: record.afterPly,
+    limit: record.limit,
+    attempts: record.attempts,
+    createdAt: record.createdAt,
+    startedAt: record.startedAt,
+    completedAt: record.completedAt,
+    failureCode: record.failureCode,
+    totalCount: record.totalCount,
+    nextAfterPly: record.nextAfterPly,
+    retryable: record.status === 'FAILED' && canRetry(record.failureCode),
+    processedCount: items.length,
+    rejectedCount: rejections.length,
+    rejections,
     createdCount: items.filter((item) => item.outcome === 'CREATED').length,
     existingCount: items.filter((item) => item.outcome === 'EXISTING').length,
     reviewCount: items.filter((item) => item.review).length,
     failedCount: items.filter((item) => item.outcome === 'FAILED').length,
-    puzzleIds: items.flatMap((item) => item.puzzleId ? [item.puzzleId] : []),
+    puzzleIds: items.flatMap((item) => (item.puzzleId ? [item.puzzleId] : [])),
   };
 }
 
@@ -29,15 +48,20 @@ export class OperationsRepository {
 
   async registerGeneration(analysisId: string, limit: number, afterPly: number) {
     return this.database.client.$transaction(async (tx) => {
-      const analysis = await tx.analysis.findUnique({ where: { id: analysisId }, select: { status: true } });
+      const analysis = await tx.analysis.findUnique({
+        where: { id: analysisId },
+        select: { status: true },
+      });
       if (!analysis) return { error: 'analysis_not_found' } as const;
       if (analysis.status !== 'COMPLETED') return { error: 'analysis_not_completed' } as const;
       const key = { analysisId, kind: 'GENERATION' as const, afterPly, limit };
       await tx.backgroundOperation.createMany({
-        data: { ...key, revision: 'training-exercise-v1', lastPly: afterPly }, skipDuplicates: true,
+        data: { ...key, revision: 'training-exercise-v1', lastPly: afterPly },
+        skipDuplicates: true,
       });
       const row = await tx.backgroundOperation.findUniqueOrThrow({
-        where: { analysisId_kind_afterPly_limit: key }, include: generation,
+        where: { analysisId_kind_afterPly_limit: key },
+        include: generation,
       });
       return { operation: generationStatus(row) } as const;
     });
@@ -45,15 +69,18 @@ export class OperationsRepository {
 
   async generation(id: string) {
     const row = await this.database.client.backgroundOperation.findUnique({
-      where: { id, kind: 'GENERATION' }, include: generation,
+      where: { id, kind: 'GENERATION' },
+      include: generation,
     });
     return row && generationStatus(row);
   }
 
   async generations(analysisId: string) {
     const rows = await this.database.client.backgroundOperation.findMany({
-      where: { analysisId, kind: 'GENERATION' }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      include: generation, take: 20,
+      where: { analysisId, kind: 'GENERATION' },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      include: generation,
+      take: 20,
     });
     return rows.map(generationStatus);
   }
@@ -66,13 +93,25 @@ export class OperationsRepository {
       if (row.status !== 'FAILED' || !canRetry(row.failureCode)) return 'conflict';
       const { count } = await tx.backgroundOperation.updateMany({
         where: { id: row.id, status: 'FAILED', delivery: row.delivery },
-        data: { status: 'QUEUED', attempts: 0, dispatchAt: new Date(), completedAt: null, failureCode: null },
+        data: {
+          status: 'QUEUED',
+          attempts: 0,
+          dispatchAt: new Date(),
+          completedAt: null,
+          failureCode: null,
+        },
       });
       if (!count) return 'conflict';
       if (kind === 'ANALYSIS') {
-        await tx.analysis.update({ where: { id: row.analysisId }, data: {
-          status: 'RUNNING', failureCode: null, completedAt: null, durationMs: null,
-        } });
+        await tx.analysis.update({
+          where: { id: row.analysisId },
+          data: {
+            status: 'RUNNING',
+            failureCode: null,
+            completedAt: null,
+            durationMs: null,
+          },
+        });
       }
       return 'accepted';
     });
@@ -81,21 +120,32 @@ export class OperationsRepository {
   ready(now: Date) {
     return this.database.client.backgroundOperation.findMany({
       where: { status: { in: pending }, dispatchAt: { lte: now } },
-      orderBy: [{ dispatchAt: 'asc' }, { id: 'asc' }], take: 25,
+      orderBy: [{ dispatchAt: 'asc' }, { id: 'asc' }],
+      take: 25,
       select: { id: true, delivery: true, kind: true, dispatchAt: true },
     });
   }
 
-  async deferDispatch(row: Awaited<ReturnType<OperationsRepository['ready']>>[number], until: Date) {
+  async deferDispatch(
+    row: Awaited<ReturnType<OperationsRepository['ready']>>[number],
+    until: Date,
+  ) {
     await this.database.client.backgroundOperation.updateMany({
-      where: { id: row.id, delivery: row.delivery, dispatchAt: row.dispatchAt, status: { in: pending } },
+      where: {
+        id: row.id,
+        delivery: row.delivery,
+        dispatchAt: row.dispatchAt,
+        status: { in: pending },
+      },
       data: { dispatchAt: until },
     });
   }
 
   expired(now: Date) {
     return this.database.client.backgroundOperation.findMany({
-      where: { status: 'RUNNING', leaseUntil: { lte: now } }, orderBy: { leaseUntil: 'asc' }, take: 25,
+      where: { status: 'RUNNING', leaseUntil: { lte: now } },
+      orderBy: { leaseUntil: 'asc' },
+      take: 25,
     });
   }
 
@@ -105,14 +155,24 @@ export class OperationsRepository {
       const owner = randomUUID();
       const leaseUntil = new Date(+now + leaseMs);
       const { count } = await tx.backgroundOperation.updateMany({
-        where: { id: payload.operationId, delivery: payload.delivery, kind, status: { in: pending } },
+        where: {
+          id: payload.operationId,
+          delivery: payload.delivery,
+          kind,
+          status: { in: pending },
+        },
         data: { status: 'RUNNING', owner, leaseUntil, startedAt: now, attempts: { increment: 1 } },
       });
       if (!count) return;
-      const row = await tx.backgroundOperation.findUniqueOrThrow({ where: { id: payload.operationId }, include: execution });
-      if (kind === 'ANALYSIS') await tx.analysis.update({
-        where: { id: row.analysisId }, data: { attemptId: owner, startedAt: now, leaseUntil },
+      const row = await tx.backgroundOperation.findUniqueOrThrow({
+        where: { id: payload.operationId },
+        include: execution,
       });
+      if (kind === 'ANALYSIS')
+        await tx.analysis.update({
+          where: { id: row.analysisId },
+          data: { attemptId: owner, startedAt: now, leaseUntil },
+        });
       return { ...row, owner };
     });
   }
@@ -123,17 +183,25 @@ export class OperationsRepository {
       const { count } = await tx.backgroundOperation.updateMany({
         where: { id: row.id, status: 'RUNNING', owner: row.owner, delivery: row.delivery },
         data: {
-          status: retryAt ? 'RETRYING' : 'FAILED', failureCode: code,
-          delivery: { increment: 1 }, owner: null, leaseUntil: null,
-          completedAt: retryAt ? null : now, dispatchAt: retryAt ?? now,
+          status: retryAt ? 'RETRYING' : 'FAILED',
+          failureCode: code,
+          delivery: { increment: 1 },
+          owner: null,
+          leaseUntil: null,
+          completedAt: retryAt ? null : now,
+          dispatchAt: retryAt ?? now,
         },
       });
-      if (count && !retryAt && row.kind === 'ANALYSIS') await tx.analysis.update({
-        where: { id: row.analysisId }, data: {
-          status: 'FAILED', failureCode: code, completedAt: now,
-          durationMs: row.startedAt ? +now - +row.startedAt : null,
-        },
-      });
+      if (count && !retryAt && row.kind === 'ANALYSIS')
+        await tx.analysis.update({
+          where: { id: row.analysisId },
+          data: {
+            status: 'FAILED',
+            failureCode: code,
+            completedAt: now,
+            durationMs: row.startedAt ? +now - +row.startedAt : null,
+          },
+        });
       return count > 0;
     });
   }

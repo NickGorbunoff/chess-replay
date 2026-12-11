@@ -1,4 +1,4 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, type OnModuleDestroy } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { readEnvironment } from '../config/environment.js';
 import { PrismaClient } from '../generated/prisma/client.js';
@@ -11,7 +11,10 @@ export class DatabaseService implements OnModuleDestroy {
     const databaseUrl = new URL(readEnvironment().databaseUrl);
     const options = databaseUrl.searchParams.get('options');
     // PostgreSQL applies startup options on every new connection in the pool.
-    databaseUrl.searchParams.set('options', options ? `${options} -c TimeZone=UTC` : '-c TimeZone=UTC');
+    databaseUrl.searchParams.set(
+      'options',
+      options ? `${options} -c TimeZone=UTC` : '-c TimeZone=UTC',
+    );
     this.client = new PrismaClient({
       adapter: new PrismaPg({
         connectionString: databaseUrl.toString(),

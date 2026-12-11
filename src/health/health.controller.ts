@@ -9,8 +9,11 @@ export class HealthController {
   async check() {
     try {
       await this.database.ping();
-    } catch {
-      throw new ServiceUnavailableException({ status: 'unavailable', database: 'down' });
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { status: 'unavailable', database: 'down' },
+        { cause: error },
+      );
     }
     return { status: 'ok', database: 'up' };
   }

@@ -3,7 +3,12 @@ import { Injectable } from '@nestjs/common';
 import { canRetry } from '../background/job.js';
 import { DatabaseService } from '../database/database.service.js';
 import { Prisma, type AnalysisScope as DbScope } from '../generated/prisma/client.js';
-import { type AnalysisScope, type AnalysisSettings, type AnalyzerResult, contractVersion } from './analysis-contract.js';
+import { type AnalysisScope, type AnalysisSettings, type AnalyzerResult, type MistakeCandidate, type TrainingAssessment, contractVersion } from './analysis-contract.js';
+
+// Persistence can still write legacy candidates without a saved training assessment.
+type PersistableAnalysis = Omit<AnalyzerResult, 'mistakes'> & {
+  mistakes: (Omit<MistakeCandidate, 'training'> & { training?: TrainingAssessment })[];
+};
 
 const scopes: Record<AnalysisScope, DbScope> = { both: 'BOTH', white: 'WHITE', black: 'BLACK' };
 
@@ -44,8 +49,14 @@ function withMistakeCount<T extends AnalysisSummary>({ _count, operations: [oper
 export class AnalysisRepository {
   constructor(private readonly database: DatabaseService) {}
 
-  register(gameId: string, scope: AnalysisScope, fingerprint: string, settings: AnalysisSettings, revision: string) {
-    return this.database.client.$transaction(async (tx) => {
+  async register(
+    gameId: string,
+    scope: AnalysisScope,
+    fingerprint: string,
+    settings: AnalysisSettings,
+    revision: string,
+  ) {
+    const registration = await this.database.client.$transaction(async (tx) => {
       const identity = { gameId, scope: scopes[scope], fingerprint };
       if (revision === '0.1.0') {
         const previous = await tx.analysis.findFirst({
@@ -53,9 +64,9 @@ export class AnalysisRepository {
             gameId, scope: identity.scope, contractVersion, settings: { equals: settings },
             status: 'COMPLETED', operations: { none: { kind: 'ANALYSIS' } },
           },
-          orderBy: [{ completedAt: 'desc' }, { id: 'desc' }], select: summary,
+          orderBy: [{ completedAt: 'desc' }, { id: 'desc' }], select: { id: true },
         });
-        if (previous) return { ...withMistakeCount(previous), reused: true };
+        if (previous) return { where: { id: previous.id } };
       }
       const now = new Date();
       const [inserted] = await tx.analysis.createManyAndReturn({
@@ -63,18 +74,25 @@ export class AnalysisRepository {
           startedAt: now, leaseUntil: now, attemptId: randomUUID() },
         skipDuplicates: true, select: { id: true },
       });
-      if (inserted) {
-        await tx.backgroundOperation.create({ data: { analysisId: inserted.id, kind: 'ANALYSIS', revision } });
-      }
+      if (!inserted) return { where: { gameId_scope_fingerprint: identity } };
+
+      await tx.backgroundOperation.create({ data: { analysisId: inserted.id, kind: 'ANALYSIS', revision } });
+      // The worker cannot see a new registration until this transaction commits.
       const row = await tx.analysis.findUniqueOrThrow({
-        where: { gameId_scope_fingerprint: identity }, select: summary,
+        where: { id: inserted.id }, select: summary,
       });
-      return { ...withMistakeCount(row), reused: !inserted };
+      return { created: row };
     });
+
+    if (registration.created) return { ...withMistakeCount(registration.created), reused: false };
+    const row = await this.readSnapshot((tx) =>
+      tx.analysis.findUniqueOrThrow({ where: registration.where, select: summary }),
+    );
+    return { ...withMistakeCount(row), reused: true };
   }
 
   async complete(transaction: Prisma.TransactionClient, id: string, attemptId: string,
-    result: AnalyzerResult, durationMs: number, engineIdentity: string): Promise<boolean> {
+    result: PersistableAnalysis, durationMs: number, engineIdentity: string): Promise<boolean> {
     const { count } = await transaction.analysis.updateMany({
       where: { id, attemptId, status: 'RUNNING' },
       data: {
@@ -99,19 +117,34 @@ export class AnalysisRepository {
   }
 
   async list(gameId: string) {
-    const rows = await this.database.client.analysis.findMany({
-      where: { gameId },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      select: summary,
-    });
+    const rows = await this.readSnapshot((tx) =>
+      tx.analysis.findMany({
+        where: { gameId },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        select: summary,
+      }),
+    );
     return rows.map(withMistakeCount);
   }
 
   async details(id: string) {
-    const row = await this.database.client.analysis.findUnique({
-      where: { id },
-      select: { ...summary, mistakes: { orderBy: { ply: 'asc' }, omit: { analysisId: true, training: true } } },
-    });
+    const row = await this.readSnapshot((tx) =>
+      tx.analysis.findUnique({
+        where: { id },
+        select: {
+          ...summary,
+          mistakes: { orderBy: { ply: 'asc' }, omit: { analysisId: true, training: true } },
+        },
+      }),
+    );
     return row && withMistakeCount(row);
+  }
+
+  private readSnapshot<T>(query: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    // Prisma reads relations separately. Keep the operation, metadata, and mistakes
+    // on the same snapshot if the worker commits a result during the read.
+    return this.database.client.$transaction(query, {
+      isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+    });
   }
 }

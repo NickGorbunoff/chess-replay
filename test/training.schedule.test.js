@@ -32,7 +32,11 @@ test('wrong moves reset the interval and unrated moves leave existing state unch
   const now = new Date('2026-12-31T23:59:00Z');
   const state = { stage: 3, nextReviewAt: now, lastReviewedAt: new Date(+now - 1000) };
   assert.deepEqual(schedule(state, 'UNRATED', now), state);
-  assert.deepEqual(schedule(null, 'UNRATED', now), { stage: 0, nextReviewAt: now, lastReviewedAt: null });
+  assert.deepEqual(schedule(null, 'UNRATED', now), {
+    stage: 0,
+    nextReviewAt: now,
+    lastReviewedAt: null,
+  });
   const reset = schedule(state, 'INCORRECT', now);
   assert.deepEqual(reset, { stage: 0, nextReviewAt: now, lastReviewedAt: now });
   const solved = schedule(reset, 'CORRECT', now);
@@ -43,7 +47,11 @@ test('wrong moves reset the interval and unrated moves leave existing state unch
 test('assisted solves wait a day without advancing a stage', () => {
   const now = new Date('2026-12-11T12:00:00Z');
   const current = { stage: 3, nextReviewAt: now, lastReviewedAt: null };
-  for (const [level, stage] of [[1, 3], [2, 0], [3, 0]]) {
+  for (const [level, stage] of [
+    [1, 3],
+    [2, 0],
+    [3, 0],
+  ]) {
     const next = schedule(current, 'CORRECT', now, level);
     assert.equal(next.stage, stage);
     assert.equal(next.nextReviewAt.toISOString(), '2026-12-12T12:00:00.000Z');

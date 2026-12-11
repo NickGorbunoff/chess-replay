@@ -1,12 +1,21 @@
 import type { ServerResponse } from 'node:http';
-import { BadRequestException, Body, Controller, Get, HttpCode, Param, Post, Query, Res } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+  Res,
+} from '@nestjs/common';
 import { OperationsRepository } from '../background/operations.repository.js';
 import { isUciMove } from '../analysis/analysis-contract.js';
 import { normalizeChessComUsername } from '../games/chesscom/chesscom.client.js';
 import { isRecord } from './puzzle-contract.js';
 import { respond } from './puzzle-http.js';
 import { PuzzleError, PuzzlesService } from './puzzles.service.js';
-
 
 function invalid(message: string): never {
   throw new BadRequestException({ code: 'invalid_input', message });
@@ -27,7 +36,10 @@ function integer(value: unknown, name: string, min: number, max: number, fallbac
   return value;
 }
 
-async function cancellable<T>(response: ServerResponse, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+async function cancellable<T>(
+  response: ServerResponse,
+  operation: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   const cancellation = new AbortController();
   const cancel = () => cancellation.abort();
   response.once('close', cancel);
@@ -49,11 +61,18 @@ async function generationDatabase<T>(operation: Promise<T>) {
 
 @Controller()
 export class PuzzlesController {
-  constructor(private readonly puzzles: PuzzlesService, private readonly operations: OperationsRepository) {}
+  constructor(
+    private readonly puzzles: PuzzlesService,
+    private readonly operations: OperationsRepository,
+  ) {}
 
   @Post('analyses/:id/puzzles/generate')
   @HttpCode(202)
-  generate(@Param('id') id: string, @Body() input: unknown, @Res({ passthrough: true }) response: ServerResponse) {
+  generate(
+    @Param('id') id: string,
+    @Body() input: unknown,
+    @Res({ passthrough: true }) response: ServerResponse,
+  ) {
     const analysisId = readId(id, 'id');
     const body = input === undefined ? {} : input;
     if (!isRecord(body)) invalid('Generation settings must be an object');
@@ -64,13 +83,17 @@ export class PuzzlesController {
     if (body.minImprovementCp !== undefined || body.minMarginCp !== undefined) {
       invalid('Exercise thresholds are set during analysis');
     }
-    return respond((async () => {
-      const result = await generationDatabase(this.operations.registerGeneration(analysisId, limit, afterPly));
-      if (result.error) throw new PuzzleError(result.error);
-      const statusUrl = `/puzzle-generations/${result.operation.id}`;
-      response.setHeader('Location', statusUrl);
-      return { ...result.operation, statusUrl };
-    })());
+    return respond(
+      (async () => {
+        const result = await generationDatabase(
+          this.operations.registerGeneration(analysisId, limit, afterPly),
+        );
+        if (result.error) throw new PuzzleError(result.error);
+        const statusUrl = `/puzzle-generations/${result.operation.id}`;
+        response.setHeader('Location', statusUrl);
+        return { ...result.operation, statusUrl };
+      })(),
+    );
   }
 
   @Get('analyses/:id/puzzle-generations')
@@ -80,39 +103,47 @@ export class PuzzlesController {
 
   @Get('puzzle-generations/:id')
   generation(@Param('id') id: string) {
-    return respond((async () => {
-      const result = await generationDatabase(this.operations.generation(readId(id, 'id')));
-      if (!result) throw new PuzzleError('generation_not_found');
-      return result;
-    })());
+    return respond(
+      (async () => {
+        const result = await generationDatabase(this.operations.generation(readId(id, 'id')));
+        if (!result) throw new PuzzleError('generation_not_found');
+        return result;
+      })(),
+    );
   }
 
   @Post('puzzle-generations/:id/retry')
   @HttpCode(202)
   retry(@Param('id') id: string, @Res({ passthrough: true }) response: ServerResponse) {
     const operationId = readId(id, 'id');
-    return respond((async () => {
-      const result = await generationDatabase(this.operations.retry(operationId, 'GENERATION'));
-      if (result === 'missing') throw new PuzzleError('generation_not_found');
-      if (result === 'conflict') throw new PuzzleError('retry_not_available');
-      const statusUrl = `/puzzle-generations/${operationId}`;
-      response.setHeader('Location', statusUrl);
-      return { id: operationId, status: 'QUEUED', statusUrl };
-    })());
+    return respond(
+      (async () => {
+        const result = await generationDatabase(this.operations.retry(operationId, 'GENERATION'));
+        if (result === 'missing') throw new PuzzleError('generation_not_found');
+        if (result === 'conflict') throw new PuzzleError('retry_not_available');
+        const statusUrl = `/puzzle-generations/${operationId}`;
+        response.setHeader('Location', statusUrl);
+        return { id: operationId, status: 'QUEUED', statusUrl };
+      })(),
+    );
   }
 
   @Get('puzzles')
   list(@Query() query: Record<string, unknown>) {
     const { limit, cursor, gameId, username } = query;
-    if (limit !== undefined && (typeof limit !== 'string' || !/^\d+$/.test(limit))) invalid('Invalid limit');
+    if (limit !== undefined && (typeof limit !== 'string' || !/^\d+$/.test(limit)))
+      invalid('Invalid limit');
     const pageSize = integer(limit === undefined ? undefined : Number(limit), 'limit', 1, 100, 20);
     const player = normalizeChessComUsername(username);
     if (username !== undefined && !player) invalid('Invalid player username');
-    return respond(this.puzzles.list(pageSize,
-      cursor === undefined ? undefined : readId(cursor, 'cursor'),
-      gameId === undefined ? undefined : readId(gameId, 'gameId'),
-      player,
-    ));
+    return respond(
+      this.puzzles.list(
+        pageSize,
+        cursor === undefined ? undefined : readId(cursor, 'cursor'),
+        gameId === undefined ? undefined : readId(gameId, 'gameId'),
+        player,
+      ),
+    );
   }
 
   @Get('puzzles/:id')
@@ -127,7 +158,11 @@ export class PuzzlesController {
 
   @Post('puzzles/:id/check')
   @HttpCode(200)
-  check(@Param('id') id: string, @Body() body: unknown, @Res({ passthrough: true }) response: ServerResponse) {
+  check(
+    @Param('id') id: string,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) response: ServerResponse,
+  ) {
     const puzzleId = readId(id, 'id');
     const move = isRecord(body) ? body.move : undefined;
     if (!isUciMove(move)) invalid('move must use lowercase UCI notation');

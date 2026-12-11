@@ -1,16 +1,32 @@
 import { Injectable } from '@nestjs/common';
-import { AnalyzerError, type AnalyzerErrorCode, readEvaluation, readTraining } from '../analysis/analysis-contract.js';
+import {
+  AnalyzerError,
+  type AnalyzerErrorCode,
+  readEvaluation,
+  readTraining,
+} from '../analysis/analysis-contract.js';
 import { AnalysisSlots } from '../analysis/analysis-slots.js';
 import { PythonAnalyzer } from '../analysis/python-analyzer.js';
 import { puzzleVersion, readLegality } from './puzzle-contract.js';
 import { PuzzlesRepository } from './puzzles.repository.js';
 
-export type PuzzleErrorCode = Exclude<AnalyzerErrorCode, 'invalid_pgn'> | 'analysis_not_found' |
-  'analysis_not_completed' | 'generation_not_found' | 'retry_not_available' | 'puzzle_not_found' | 'review_only' |
-  'analysis_capacity_reached' | 'database_error' | 'illegal_move';
+export type PuzzleErrorCode =
+  | Exclude<AnalyzerErrorCode, 'invalid_pgn'>
+  | 'analysis_not_found'
+  | 'analysis_not_completed'
+  | 'generation_not_found'
+  | 'retry_not_available'
+  | 'puzzle_not_found'
+  | 'review_only'
+  | 'analysis_capacity_reached'
+  | 'database_error'
+  | 'illegal_move';
 
 export class PuzzleError extends Error {
-  constructor(readonly code: PuzzleErrorCode, options?: ErrorOptions) {
+  constructor(
+    readonly code: PuzzleErrorCode,
+    options?: ErrorOptions,
+  ) {
     super(code, options);
     this.name = 'PuzzleError';
   }
@@ -53,15 +69,26 @@ export class PuzzlesService {
   async review(id: string) {
     const row = await database(this.puzzles.review(id));
     if (!row) throw new PuzzleError('puzzle_not_found');
-    const { training, playedMove, bestMove, bestEvaluation, playedEvaluation, principalVariation } = row.mistake;
+    const { training, playedMove, bestMove, bestEvaluation, playedEvaluation, principalVariation } =
+      row.mistake;
     try {
       const saved = training === null ? [] : readTraining(training, playedMove).lines;
       return {
         playedMove,
-        lines: saved.length ? saved : [
-          { move: bestMove, evaluation: readEvaluation(bestEvaluation), variation: principalVariation },
-          { move: playedMove, evaluation: readEvaluation(playedEvaluation), variation: [playedMove] },
-        ],
+        lines: saved.length
+          ? saved
+          : [
+              {
+                move: bestMove,
+                evaluation: readEvaluation(bestEvaluation),
+                variation: principalVariation,
+              },
+              {
+                move: playedMove,
+                evaluation: readEvaluation(playedEvaluation),
+                variation: [playedMove],
+              },
+            ],
       };
     } catch (error) {
       throw new PuzzleError(failureCode(error));
@@ -74,15 +101,30 @@ export class PuzzlesService {
     if (puzzle.status === 'REVIEW') throw new PuzzleError('review_only');
     const releaseSlot = this.acquire();
     try {
-      const legal = readLegality(await this.analyzer.puzzle({
-        operation: 'check_move', version: puzzleVersion,
-        fen: puzzle.initialFen, color: puzzle.color.toLowerCase(), move,
-      }, signal));
+      const legal = readLegality(
+        await this.analyzer.puzzle(
+          {
+            operation: 'check_move',
+            version: puzzleVersion,
+            fen: puzzle.initialFen,
+            color: puzzle.color.toLowerCase(),
+            move,
+          },
+          signal,
+        ),
+      );
       if (!legal) throw new PuzzleError('illegal_move');
-      const training = puzzle.mistake.training === null ? null : readTraining(puzzle.mistake.training, puzzle.playedMove);
+      const training =
+        puzzle.mistake.training === null
+          ? null
+          : readTraining(puzzle.mistake.training, puzzle.playedMove);
       const accepted = training ? training.accepted_moves.includes(move) : move === puzzle.solution;
-      const assessed = move === puzzle.playedMove || training?.lines.some((line) => line.move === move);
-      return { correct: accepted, outcome: accepted ? 'correct' : assessed ? 'incorrect' : 'unrated' };
+      const assessed =
+        move === puzzle.playedMove || training?.lines.some((line) => line.move === move);
+      return {
+        correct: accepted,
+        outcome: accepted ? 'correct' : assessed ? 'incorrect' : 'unrated',
+      };
     } catch (error) {
       throw new PuzzleError(failureCode(error));
     } finally {
