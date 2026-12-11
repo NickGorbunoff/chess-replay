@@ -787,9 +787,86 @@ test('different settings and sides produce separate analyses and keep engine met
   state.engine = 'test-engine-v2';
   const newSide = await analyze(stored.id, { scope: 'black' });
   assert.equal(new Set([original.id, newSettings.id, newSide.id]).size, 3);
+  for (const result of [original, newSettings, newSide]) {
+    assert.equal(result.status, 'COMPLETED', result.failureCode ?? undefined);
+  }
   assert.equal(original.engineIdentity, 'test-engine-v1');
   assert.equal(newSide.engineIdentity, 'test-engine-v2');
   assert.equal(call.mock.callCount(), 3);
+});
+
+test('reads analysis status and results from one snapshot during worker completion', async () => {
+  const writer = new pg.Client({
+    connectionString: databaseUrl.toString(),
+    connectionTimeoutMillis: 2_000,
+  });
+  await stopWorker();
+  let pending;
+  try {
+    const saved = await repository.insertIfAbsent(game('analysis-read-snapshot'));
+    const accepted = await registerAnalysis(saved.id, {});
+    await writer.connect();
+    const {
+      rows: [{ pid }],
+    } = await writer.query('SELECT pg_backend_pid() AS pid');
+    await writer.query('BEGIN');
+    await writer.query('LOCK TABLE "BackgroundOperation" IN ACCESS EXCLUSIVE MODE');
+
+    const historyUrl = `/games/${saved.id}/analyses`;
+    pending = Promise.allSettled([request(accepted.statusUrl), request(historyUrl)]);
+    // Both reads have reached the separate Prisma query for the operation.
+    // Commit the result before that query can read the operation row.
+    await until(
+      async () => {
+        const { rowCount } = await admin.query(
+          `SELECT pid FROM pg_stat_activity
+           WHERE datname = $1 AND state = 'active'
+             AND query ~ '^[[:space:]]*SELECT' AND query LIKE '%"BackgroundOperation"%'
+             AND $2::integer = ANY(pg_blocking_pids(pid))`,
+          [databaseName, pid],
+        );
+        return rowCount === 2;
+      },
+      'PostgreSQL did not report both analysis reads waiting on the operation table',
+      1_200,
+    );
+    await writer.query(
+      `UPDATE "Analysis"
+       SET status = 'COMPLETED', "engineIdentity" = 'snapshot-engine', "engineVersion" = 'Stockfish fixture',
+           positions = 1, "durationMs" = 10, "completedAt" = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [accepted.id],
+    );
+    await writer.query(
+      `UPDATE "BackgroundOperation" SET status = 'COMPLETED', "completedAt" = CURRENT_TIMESTAMP
+       WHERE "analysisId" = $1`,
+      [accepted.id],
+    );
+    await writer.query('COMMIT');
+
+    const [details, [history]] = (await pending).map((result) => {
+      if (result.status === 'rejected') throw result.reason;
+      return result.value;
+    });
+    assert.deepEqual(
+      [details, history].map(({ status, engineIdentity }) => ({ status, engineIdentity })),
+      [
+        { status: 'QUEUED', engineIdentity: null },
+        { status: 'QUEUED', engineIdentity: null },
+      ],
+    );
+
+    const fresh = await request(accepted.statusUrl);
+    assert.equal(fresh.status, 'COMPLETED');
+    assert.equal(fresh.engineIdentity, 'snapshot-engine');
+  } finally {
+    try {
+      await writer.end();
+    } finally {
+      await pending;
+      await startWorker();
+    }
+  }
 });
 
 test('accepts equivalent work once and limits independent executions outside any transaction', async (t) => {
