@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!index.html
+!vite.config.ts
+!tsconfig*.json
+!nginx.conf
+!src/
+!src/**
+!public/
+!public/**
+src/test/
+**/.env*
+**/secrets/
+**/*.key
+**/*.pem

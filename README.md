@@ -2,36 +2,116 @@
 
 ChessReplay is a backend-first project for turning mistakes from completed Chess.com games into personalized puzzles. The NestJS API imports recent games into PostgreSQL and exposes stored game metadata and PGN.
 
-## Local setup
+## Run with Docker
 
-Install Node.js 24 LTS and Docker with Compose. If you use nvm, run `nvm install` and `nvm use` in the project directory.
+Install Docker Desktop or Docker Engine with BuildKit and the Compose plugin.
+Run from the repository root:
+
+```sh
+docker compose up -d --build --wait
+```
+
+Open [http://localhost:8080](http://localhost:8080). The default stack publishes
+only Nginx on loopback. Nginx serves the Vite production build, falls back to
+`index.html` for client routes, and strips `/api` when proxying to Nest. Set
+`APP_PORT` in the shell or an optional `.env` file to change the browser port.
+The fresh-clone defaults work without an `.env` file.
+
+| Operation | Docker command | Optional npm equivalent |
+| --- | --- | --- |
+| Start | `docker compose up -d --build --wait` | `npm run app:up` |
+| Stop | `docker compose down` | `npm run app:down` |
+| Restart | `docker compose down && docker compose up -d --wait` | `npm run app:restart` |
+| Follow logs | `docker compose logs -f` | `npm run app:logs` |
+| Show status | `docker compose ps -a` | `npm run app:status` |
+| Build images | `docker compose build` | `npm run app:build` |
+
+PostgreSQL and Redis keep the named `postgres-data` and `redis-data` volumes.
+Normal shutdown and restart preserve games, analyses, exercises, training,
+hint history, and pending operations. Redis keeps its AOF and uses
+`noeviction`. Keep the same Compose project name to reuse those volumes.
+
+PostgreSQL readiness triggers the one-shot `prisma migrate deploy` service.
+API and worker startup require that migration to exit successfully. The worker
+also waits for Redis. An exited `migrate` container with status 0 is expected.
+If startup fails, run `docker compose ps -a` and inspect
+`docker compose logs migrate api worker frontend`. Fix migration or connection
+errors and rerun startup. Migrations do not reset existing data.
+
+API and worker use the same non-root runtime image with Node.js 24,
+Python 3.14 and Stockfish 19. The worker retains its normal shutdown deadline and
+has a 330-second Compose stop allowance for the longest supported drain period
+and cleanup. The migration image includes the locked Prisma CLI. The frontend
+image contains Nginx and the static build. Docker selects the native platform
+unless explicitly overridden. The build selects and verifies the official
+universal Stockfish binary for Linux ARM64 or AMD64.
+
+Host `DATABASE_URL` and `REDIS_URL` apply to host commands. Containers use
+`CONTAINER_DATABASE_URL` and `CONTAINER_REDIS_URL` with Docker DNS defaults
+(`postgres` and `redis`). The bundled PostgreSQL password is a local demo
+default. For a different password, set `CONTAINER_POSTGRES_PASSWORD` and the
+matching `CONTAINER_DATABASE_URL` together, with URL encoding where required.
+PostgreSQL applies the initialization password only to a new volume. The
+existing analyzer and worker controls in `.env.example` apply to both modes.
+Use `CONTAINER_ANALYZER_DIRECTORY`, `CONTAINER_ANALYZER_PYTHON`, and
+`CONTAINER_STOCKFISH_PATH` for paths inside the image. No host paths are mounted
+by default. The browser build uses a public fixed `/api` prefix.
+
+### Local setup with host tools
+
+Stop the full stack before switching to host development. Install Node.js 24
+LTS (or run `nvm install` and `nvm use`) and follow the
+[Python and Stockfish setup](#install-python-and-stockfish). Then run:
 
 ```sh
 test -f .env || cp .env.example .env
 npm ci
-docker compose up -d --wait
+npm --prefix frontend ci
+docker compose -f compose.yaml -f compose.dev.yaml up -d --wait postgres redis
 npx prisma migrate deploy
 npm run dev
 ```
 
-In a second terminal:
+Wait for the API build, then run `npm run dev:worker` and
+`npm --prefix frontend run dev` in their own terminals. Use
+[http://127.0.0.1:5173](http://127.0.0.1:5173) for Vite,
+`curl --fail-with-body http://127.0.0.1:3000/health` for the API, and host IDE
+run configurations for debugging. TypeScript rebuilds on save and Node restarts
+the API and worker on successful builds. Vite applies frontend changes without
+a rebuild of the Docker images. Restart after analyzer environment or Prisma
+schema changes and apply new committed migrations with `npx prisma migrate deploy`.
 
-```sh
-curl --fail-with-body http://localhost:3000/health
-```
+The dev override publishes PostgreSQL and Redis on loopback only. If those
+ports are occupied, set `HOST_POSTGRES_PORT` or `HOST_REDIS_PORT` and update the
+corresponding host URL. Use Ctrl+C to stop the host processes and then
+`docker compose -f compose.yaml -f compose.dev.yaml down` before switching back
+to the full stack. Set `PORT` in `.env` and update Vite's `API_PROXY_TARGET` if
+the host API port is occupied.
 
-A ready instance returns HTTP 200 and `{"status":"ok","database":"up"}`. Each check executes `SELECT 1` through Prisma. A failed check returns HTTP 503 and `{"status":"unavailable","database":"down"}`. The app can recover after PostgreSQL comes back without an app restart.
+### Docker smoke checks and bundled notices
 
-The Compose credentials are local defaults. PostgreSQL is published on loopback port 5432 and uses a named volume. Set `PORT` in `.env` to change the API port. If port 5432 is occupied, change the host port in `compose.yaml` and match it in `DATABASE_URL`. The local setup uses the default `public` schema. Each app connection sets its PostgreSQL session time zone to UTC.
+Run `sh scripts/docker-smoke.sh` for a fresh Compose project, isolated volumes,
+and a dynamically assigned loopback port. It checks migrations, SPA fallback,
+API readiness through Nginx, non-root runtime processes, and the actual Python
+and Stockfish installations. GitHub Actions runs this check on native Linux
+AMD64 and ARM64 runners. The local verification used native ARM64 and explicit
+AMD64 emulation under Docker Desktop on Apple Silicon. Native AMD64 execution
+has not been verified locally.
 
-Use Ctrl+C to stop the API, then run `docker compose down` to stop PostgreSQL. The named volume persists across restarts.
+The runtime image bundles the unmodified official [Stockfish 19 release
+binaries and matching source](https://github.com/official-stockfish/Stockfish/releases/tag/sf_19).
+Release notices, including GPLv3 and author information, are installed under
+`/usr/local/share/doc/stockfish`. The analyzer venv retains the licenses and
+copyright metadata included by [python-chess 1.999](https://pypi.org/project/python-chess/1.999/)
+and [chess 1.11.2](https://pypi.org/project/chess/1.11.2/). PyPI provides the exact
+source distributions. python-chess is licensed GPL-3.0-or-later.
 
-On macOS and Linux, `npm run dev` generates the Prisma client and builds the API
-on startup. TypeScript recompiles backend source changes and Node restarts Nest
-after a successful emit. Type errors leave the last successful build running.
-Restart the command after changing the backend `.env` or Prisma schema, and run
-`npx prisma migrate deploy` when you add a migration. For a one-time production
-build, use `npm run build` followed by `npm start`.
+Before distributing images, confirm that recipients can obtain complete
+corresponding source for the shipped GPL-covered components, including
+applicable build inputs and Stockfish network files, and that notices are
+available with the images. Use a distribution method permitted by
+[GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6). These source
+references identify the shipped versions. The full license review is a separate task.
 
 ## Checks
 
@@ -287,7 +367,7 @@ commands from the project root:
 ```sh
 test -f .env || cp .env.example .env
 npm ci
-docker compose up -d --wait postgres redis
+docker compose -f compose.yaml -f compose.dev.yaml up -d --wait postgres redis
 npx prisma migrate deploy
 npm run build
 npm start
@@ -303,7 +383,7 @@ For development, use `npm run dev` for the API, wait for the initial build, and
 run `npm run dev:worker` in another terminal. Both watch the compiled app
 produced by the API's TypeScript watcher. Start the frontend separately with
 `npm --prefix frontend run dev`. Use Ctrl+C to stop the worker and API.
-`docker compose stop postgres redis` stops the services and preserves the
+`docker compose -f compose.yaml -f compose.dev.yaml stop postgres redis` stops the services and preserves the
 `postgres-data` and `redis-data` named volumes.
 
 The Compose Redis port is loopback-only. Redis 8 uses append-only persistence
@@ -451,9 +531,9 @@ curl -fsS "$base/games/$game_id/analyses"
 
 Repeat the status GET until `COMPLETED`. If it stays `QUEUED`, check
 `docker compose ps postgres redis` and the worker logs. To verify an outage in
-local development, stop Redis with `docker compose stop redis`, register an
+host development, stop Redis with `docker compose -f compose.yaml -f compose.dev.yaml stop redis`, register an
 analysis with different settings, and confirm its queued status. Start Redis
-again with `docker compose up -d --wait redis`. The same URL will show the
+again with `docker compose -f compose.yaml -f compose.dev.yaml up -d --wait redis`. The same URL will show the
 operation after dispatch. To check worker recovery, stop only the worker and
 restart `npm run start:worker`. Leave PostgreSQL and Redis running.
 
@@ -591,7 +671,7 @@ the repository root:
 test -f .env || cp .env.example .env
 npm ci
 npm --prefix frontend ci
-docker compose up -d --wait postgres redis
+docker compose -f compose.yaml -f compose.dev.yaml up -d --wait postgres redis
 npx prisma migrate deploy
 npm run dev
 ```
@@ -649,8 +729,10 @@ prefix when forwarding.
 
 ### Browser smoke test with real data
 
-1. On Dashboard, enter a public Chess.com username such as `Hikaru` and select
-   **Import games**. Confirm that the stored-game total and import summary appear.
+1. On Dashboard, enter a public Chess.com username such as `Hikaru`. Use **View
+   saved games** to open that player's library without importing, or **Import
+   games** to fetch recent games from Chess.com. After importing, confirm that
+   the stored-game total and import summary appear.
 2. Open **Games**, choose a game, and use the move arrows and **Flip board**.
 3. Choose the selected player's side and select **Start analysis**. After completion,
    select a mistake to go back to that position and choose **Generate exercises**.

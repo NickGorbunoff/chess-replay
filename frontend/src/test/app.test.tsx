@@ -66,6 +66,26 @@ function coordinates(board: HTMLElement, square: string) {
 }
 
 describe('Dashboard and games', () => {
+  it('opens saved games for a normalized player without importing', async () => {
+    const { user, fetcher } = start(
+      '/',
+      (url) => {
+        if (url.pathname.endsWith('/analyses')) return [];
+        expect(url.pathname).toBe('/api/games');
+        expect(url.searchParams.get('username')).toBe('hikaru');
+        return { games: [game], nextCursor: null };
+      },
+      '',
+    );
+    await user.type(screen.getByLabelText('Chess.com username'), '  HIKARU ');
+    await user.click(screen.getByRole('button', { name: 'View saved games' }));
+    expect(
+      await screen.findByRole('link', { name: 'Open game: hikaru vs opponent' }),
+    ).toBeVisible();
+    expect(localStorage.getItem('chessreplay.player')).toBe('hikaru');
+    expect(fetcher.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
+  });
+
   it('normalizes username, submits once, displays real import totals and remembers the selection', async () => {
     const response = deferred<object>();
     const { user, fetcher } = start(
@@ -124,6 +144,25 @@ describe('Dashboard and games', () => {
     await user.click(screen.getByRole('button', { name: 'Import games' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Chess.com player not found');
     expect(localStorage.getItem('chessreplay.player')).toBeNull();
+  });
+
+  it('offers training for the owner of exercises from a single-side analysis', async () => {
+    const blackAnalysis = { ...analysis, scope: 'BLACK' };
+    const { user } = start(`/games/${gameId}`, (url, init) => {
+      if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
+      if (url.pathname.endsWith('/analyses')) return [blackAnalysis];
+      if (url.pathname === `/api/analyses/${analysisId}`) return { ...blackAnalysis, mistakes: [] };
+      if (url.pathname.endsWith('/puzzle-generations')) return [generation];
+      if (url.pathname === '/api/learners') {
+        expect(init?.body).toContain('"username":"opponent"');
+        return { ...trainingLearner, username: 'opponent' };
+      }
+      if (url.pathname === '/api/training/queue') return { puzzles: [], nextCursor: null };
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    });
+    await user.click(await screen.findByRole('button', { name: /Train as @opponent/ }));
+    expect(await screen.findByRole('heading', { name: 'No puzzles due or new' })).toBeVisible();
+    expect(localStorage.getItem('chessreplay.player')).toBe('opponent');
   });
 
   it('follows opaque game cursors, shows analysis status, and never fetches PGN on the list', async () => {

@@ -304,6 +304,12 @@ input::placeholder {
   gap: 9px;
   align-items: center;
 }
+.import-card .input-row {
+  flex-wrap: wrap;
+}
+.import-card .input-prefix {
+  flex-basis: 100%;
+}
 .input-prefix {
   display: flex;
   align-items: center;
@@ -868,13 +874,6 @@ input::placeholder {
     grid-column: 2;
     grid-row: 3;
     justify-self: end;
-  }
-  .import-card .input-row {
-    align-items: stretch;
-    flex-wrap: wrap;
-  }
-  .import-card .input-prefix {
-    flex-basis: 140px;
   }
 }
 

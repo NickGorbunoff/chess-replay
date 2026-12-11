@@ -6,6 +6,12 @@
     "node": "^24.15.0"
   },
   "scripts": {
+    "app:up": "docker compose up -d --build --wait",
+    "app:down": "docker compose down",
+    "app:restart": "docker compose down && docker compose up -d --wait",
+    "app:logs": "docker compose logs -f",
+    "app:status": "docker compose ps -a",
+    "app:build": "docker compose build",
     "prisma:generate": "prisma generate",
     "prisma:validate": "prisma validate",
     "prebuild": "npm run prisma:generate",
