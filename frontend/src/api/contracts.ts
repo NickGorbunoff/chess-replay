@@ -125,10 +125,45 @@ export type Puzzle = z.infer<typeof puzzle>;
 const outcome = z.enum(['CORRECT', 'INCORRECT', 'UNRATED']);
 const stage = z.number().int().min(0).max(4);
 export const learner = z.object({ id, username: z.string() });
+const hintLevel = z.union([z.literal(1), z.literal(2), z.literal(3)]);
+const assistanceLevel = z.union([z.literal(0), hintLevel]);
+const square = z.string().regex(/^[a-h][1-8]$/);
+const sanMove = z.object({ uci, san: z.string().min(1) });
+const explainedMove = sanMove.extend({ evaluation: evaluation.nullable() });
+const chessExplanation = z.object({
+  version: z.literal(1),
+  provider: z.literal('deterministic-v1'),
+  summary: z.string().min(1),
+  perspective: color,
+  played: explainedMove,
+  solution: explainedMove,
+  evaluation: z.string().nullable(),
+  improvementCp: z.number().int().nullable(),
+  observations: z.array(z.string()),
+  continuation: z.array(sanMove).min(1).max(8),
+  takeaway: z.string().nullable(),
+  limitations: z.array(z.string()),
+});
+export const trainingHint = z.discriminatedUnion('level', [
+  z.object({ level: z.literal(1), from: square, hintLevel: assistanceLevel }),
+  z.object({
+    level: z.literal(2),
+    from: square,
+    to: square,
+    move: uci,
+    promotion: z.enum(['q', 'r', 'b', 'n']).nullable(),
+    hintLevel: assistanceLevel,
+  }),
+  z.object({ level: z.literal(3), explanation: chessExplanation, hintLevel: assistanceLevel }),
+]);
+export type HintLevel = z.infer<typeof hintLevel>;
+export type TrainingHint = z.infer<typeof trainingHint>;
+export type ChessExplanation = z.infer<typeof chessExplanation>;
 export const trainingPuzzle = puzzle
   .extend({
     availability: z.enum(['new', 'due']),
     cycleId: z.uuid().nullable(),
+    hintLevel: assistanceLevel,
     stage,
     nextReviewAt: date.nullable(),
   })
@@ -143,6 +178,11 @@ export const trainingProgress = z.object({
   masteredPuzzles: count,
   totalAttempts: count,
   correctAttempts: count,
+  correctUnassisted: count,
+  correctAssisted: count,
+  incorrectUnassisted: count,
+  hintedCycles: count,
+  hintRequests: count,
   incorrectAttempts: count,
   accuracy: z.number().min(0).max(1).nullable(),
 });
@@ -151,6 +191,7 @@ export const trainingAttempt = z.object({
   correct: z.boolean(),
   outcome,
   attemptedAt: date,
+  hintLevel: assistanceLevel,
   stage,
   cycleId: id,
   nextReviewAt: date.nullable(),
@@ -164,6 +205,7 @@ export const trainingHistory = z.object({
       move: uci,
       outcome,
       attemptedAt: date,
+      hintLevel: assistanceLevel,
       stageAfter: stage,
       nextReviewAfter: date.nullable(),
       color,

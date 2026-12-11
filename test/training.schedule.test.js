@@ -39,3 +39,16 @@ test('wrong moves reset the interval and unrated moves leave existing state unch
   assert.equal(solved.stage, 1);
   assert.equal(solved.nextReviewAt.toISOString(), '2027-01-01T23:59:00.000Z');
 });
+
+test('assisted solves wait a day without advancing a stage', () => {
+  const now = new Date('2026-12-11T12:00:00Z');
+  const current = { stage: 3, nextReviewAt: now, lastReviewedAt: null };
+  for (const [level, stage] of [[1, 3], [2, 0], [3, 0]]) {
+    const next = schedule(current, 'CORRECT', now, level);
+    assert.equal(next.stage, stage);
+    assert.equal(next.nextReviewAt.toISOString(), '2026-12-12T12:00:00.000Z');
+    assert.equal(schedule(next, 'CORRECT', now), null);
+  }
+  assert.equal(schedule(current, 'CORRECT', now).stage, 4);
+  assert.equal(schedule(current, 'INCORRECT', now, 1).stage, 0);
+});

@@ -897,3 +897,19 @@ input::placeholder {
   font-size: 1.2rem;
   font-weight: 650;
 }
+
+.puzzle-explanation {
+  border-top: 1px solid var(--border);
+  padding-top: 0.75rem;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.puzzle-explanation p {
+  margin: 0;
+}
+
+.puzzle-explanation ul {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+}

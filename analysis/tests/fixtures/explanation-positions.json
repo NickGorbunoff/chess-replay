@@ -1,0 +1,13 @@
+[
+  {"name":"rook loss on the next move","fen":"1r5k/8/8/8/8/8/1R6/7K w - - 0 1","played":["b2b4","b8b4"],"solution":["b2a2"],"played_san":["Rb4","Rxb4"],"solution_san":["Ra2"],"reply_capture":"rook"},
+  {"name":"white checkmate","fen":"r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4","played":["h5h3"],"solution":["h5f7"],"played_san":["Qh3"],"solution_san":["Qxf7#"],"mate":true},
+  {"name":"black defensive move","fen":"r1bqkbnr/pppp1ppp/2n5/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 3 3","played":["g8f6"],"solution":["g7g6"],"played_san":["Nf6"],"solution_san":["g6"]},
+  {"name":"white promotion","fen":"7k/P7/8/8/8/8/8/K7 w - - 0 1","played":["a7a8n"],"solution":["a7a8q"],"played_san":["a8=N"],"solution_san":["a8=Q+"],"material":8,"promotion":"queen"},
+  {"name":"black promotion","fen":"7k/8/8/8/8/8/p7/7K b - - 0 1","played":["a2a1n"],"solution":["a2a1q"],"played_san":["a1=N"],"solution_san":["a1=Q+"],"material":8,"promotion":"queen"},
+  {"name":"castling","fen":"r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1","played":["e1c1"],"solution":["e1g1"],"played_san":["O-O-O"],"solution_san":["O-O"],"castling":true},
+  {"name":"en passant","fen":"4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1","played":["e5e6"],"solution":["e5d6"],"played_san":["e6"],"solution_san":["exd6"],"material":1,"en_passant":true},
+  {"name":"knight checks and attacks a rook without a tactical conclusion","fen":"r3k3/8/8/1N6/8/8/8/4K3 w - - 0 1","played":["b5a3"],"solution":["b5c7"],"played_san":["Na3"],"solution_san":["Nc7+"]},
+  {"name":"pinned knight remains on the board","fen":"4k3/4n3/8/8/8/8/8/4R1K1 w - - 0 1","played":["g1f1"],"solution":["g1f2"],"played_san":["Kf1"],"solution_san":["Kf2"]},
+  {"name":"attacked but defended rook","fen":"1r5k/8/8/8/8/8/R7/1R5K w - - 0 1","played":["a2a3"],"solution":["a2b2"],"played_san":["Ra3"],"solution_san":["Rab2"],"attackers":["b8"],"defenders":["b1"]},
+  {"name":"insufficient context and corrupt continuation","fen":"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1","played":["a2a3"],"solution":["e2e4","e2e3"],"played_san":["a3"],"solution_san":["e4"],"truncated":true}
+]

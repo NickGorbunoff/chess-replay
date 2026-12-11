@@ -186,6 +186,7 @@ model Puzzle {
 
   attempts           PuzzleAttempt[]
   reviews            PuzzleReview[]
+  hints              PuzzleHint[]
 
   @@unique([mistakeId, fingerprint])
   @@index([status, id])
@@ -205,6 +206,7 @@ model Learner {
   updatedAt DateTime        @updatedAt @db.Timestamptz(3)
   attempts  PuzzleAttempt[]
   reviews   PuzzleReview[]
+  hints     PuzzleHint[]
 
   @@unique([browserId, username])
 }
@@ -219,6 +221,7 @@ model PuzzleAttempt {
   requestCycleId   String?        @db.Uuid
   move             String
   outcome          AttemptOutcome
+  hintLevel        Int            @default(0)
   attemptedAt      DateTime       @db.Timestamptz(3)
   stageAfter       Int
   cycleAfter       String         @db.Uuid
@@ -244,5 +247,20 @@ model PuzzleReview {
 
   @@unique([learnerId, puzzleId])
   @@index([learnerId, nextReviewAt, puzzleId])
+  @@index([puzzleId])
+}
+
+model PuzzleHint {
+  learnerId   String    @db.Uuid
+  learner     Learner   @relation(fields: [learnerId], references: [id], onDelete: Cascade)
+  puzzleId    String    @db.Uuid
+  puzzle      Puzzle    @relation(fields: [puzzleId], references: [id], onDelete: Cascade)
+  cycleKey    String    @db.Uuid
+  highest     Int
+  pieceAt     DateTime? @db.Timestamptz(3)
+  moveAt      DateTime? @db.Timestamptz(3)
+  explainedAt DateTime? @db.Timestamptz(3)
+
+  @@id([learnerId, puzzleId, cycleKey])
   @@index([puzzleId])
 }

@@ -45,8 +45,12 @@ function ProgressDetails({ learnerId }: { learnerId: string }) {
           ['Upcoming reviews', stats.scheduledPuzzles],
           ['Mastered puzzles', stats.masteredPuzzles],
           ['Completed attempts', stats.totalAttempts],
+          ['Independent solutions', stats.correctUnassisted],
+          ['Assisted solutions', stats.correctAssisted],
+          ['Incorrect attempts', stats.incorrectAttempts],
+          ['Hinted cycles', stats.hintedCycles],
           [
-            'Training accuracy',
+            'Independent accuracy',
             stats.accuracy === null ? '—' : `${Math.round(stats.accuracy * 100)}%`,
           ],
         ].map(([label, value]) => (
@@ -120,7 +124,8 @@ function HistoryList({ learnerId }: { learnerId: string }) {
               </Link>
               <span>
                 {' '}
-                · {attempt.move} · {attempt.outcome.toLowerCase()} ·{' '}
+                · {attempt.move} · {attempt.outcome.toLowerCase()}
+                {attempt.hintLevel > 0 && ` · assisted (level ${attempt.hintLevel})`} ·{' '}
                 <time dateTime={attempt.attemptedAt}>{displayDate(attempt.attemptedAt)}</time>
               </span>
             </li>

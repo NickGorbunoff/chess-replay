@@ -705,10 +705,13 @@ games does not depend on learner identity.
 | Result | Stage and next review |
 | --- | --- |
 | New puzzle | Stage 0, immediately available |
-| First successful review | Stage 1, in 1 day |
-| Second successful review | Stage 2, in 3 days |
-| Third successful review | Stage 3, in 7 days |
-| Fourth successful review | Stage 4, mastered with no next date |
+| First independent successful review | Stage 1, in 1 day |
+| Second independent successful review | Stage 2, in 3 days |
+| Third independent successful review | Stage 3, in 7 days |
+| Fourth independent successful review | Stage 4, mastered with no next date |
+| Level 1 piece hint followed by a correct move | Keep the current stage and open a fresh cycle in 24 hours |
+| Level 2 move or Level 3 explanation requested before solving | Reset to stage 0 at disclosure. An assisted solve opens a fresh cycle in 24 hours |
+| Explain a completed successful attempt | Preserve the attempt, stage, and review date |
 | Incorrect legal move | Stage 0, due immediately |
 | Legal move with no saved assessment | Recorded as `UNRATED`. Existing stage and due date are preserved. A first such attempt keeps the puzzle immediately due at stage 0. |
 
@@ -730,7 +733,7 @@ mastered, and review-only exercises.
   the same learner.
 - `GET /training/queue?learnerId=<uuid>&limit=20` returns `{puzzles,nextCursor}`.
   Each puzzle includes `id`, `gameId`, `initialFen`, `color`, `moveNumber`,
-  `availability` (`due` or `new`), `stage`, `cycleId` and `nextReviewAt`.
+  `availability` (`due` or `new`), `stage`, `cycleId`, `hintLevel`, and `nextReviewAt`.
   Only graded exercises for the selected profile and its side to move are
   eligible. Due reviews come first by due time and puzzle ID ascending. New
   puzzles follow by ID ascending. Future, mastered and review-only exercises are
@@ -740,18 +743,21 @@ mastered, and review-only exercises.
   Use JSON null for an unattempted puzzle. The response includes the attempt
   `id`, `correct`, `outcome` (`CORRECT`, `INCORRECT` or `UNRATED`),
   `attemptedAt` and resulting `stage`, `cycleId`, `status` and
-  `nextReviewAt`. Use the returned cycle ID on the next attempt.
+  `nextReviewAt`, plus the server-recorded `hintLevel`. Use the returned cycle ID on the next attempt.
 - `GET /training/progress?learnerId=<uuid>` returns `totalPuzzles` (all eligible
   graded exercises), `newPuzzles` (never attempted), `duePuzzles` (due now,
   including overdue), `scheduledPuzzles` (future), `masteredPuzzles` and
   `availablePuzzles` (new plus due). `totalAttempts` counts all recorded legal
-  attempts. `correctAttempts` and `incorrectAttempts` count graded outcomes.
-  `accuracy` is correct divided by correct plus incorrect, or null until there
-  is a graded attempt.
+  attempts. `correctAttempts` and `incorrectAttempts` count all graded outcomes.
+  `correctUnassisted`, `correctAssisted`, and `incorrectUnassisted` separate outcomes
+  by recorded hint use. `accuracy` divides independent correct attempts by all
+  independent graded attempts, or is null when that denominator is zero.
+  `hintedCycles` counts cycles with at least one disclosure. `hintRequests` counts
+  distinct levels per cycle. Post-solve explanations are excluded.
 - `GET /training/history?learnerId=<uuid>&limit=20` returns `{attempts,nextCursor}`,
   sorted by attempt time and ID descending. Each item includes the attempt and
   puzzle IDs, game ID, move number, color, submitted UCI move, outcome, attempt time,
-  the half-move index (`ply`), and the stage and next review date after that
+  the half-move index (`ply`), the recorded hint level, and the stage and next review date after that
   attempt. In the browser, each row opens the recorded game at the position
   before that half-move.
 
@@ -823,3 +829,126 @@ The test applies migrations to a temporary database through `TEST_DATABASE_URL`,
 moves the clock across each due date, and drops the temporary database afterward.
 Set `TEST_DATABASE_URL` in `.env` as shown in `.env.example`. The application has
 no clock override endpoint or review notification.
+
+## Progressive hints and move explanations
+
+Scheduled training offers three explicit levels. **Hint** highlights the
+starting square of the stored canonical accepted move. **Show best move**
+adds an arrow and any required promotion. **Explain why** shows SAN,
+available engine evaluations, and the playable part of the verified line.
+There is no automatic disclosure after a wrong move.
+
+### Assistance lifecycle
+
+`PuzzleHint` records the highest level and the first request time for each
+level per learner, puzzle, and cycle. An internal sentinel represents an
+unattempted puzzle. The first wrong or unrated move attaches its hint record
+to the resulting cycle UUID. Older attempts default to level 0. The attempt
+response and history include the highest level present when the move committed.
+
+Hint writes and move submissions serialize using the existing learner row
+lock. A hint that commits first affects the move. If the solve commits first,
+a pre-solve hint request for that cycle returns 409. Content is prepared before
+the transaction and returned after committing the receipt. A failed
+computation, rejected request, or detected disconnect before commit leaves
+no receipt. If connectivity fails after commit, the browser may miss the
+response. Retry the same level to recover the content without recording it
+twice. Queue reloads show the saved level, but require a new explicit request
+before showing any hint content.
+
+Levels 2 and 3 reset the stage even when the learner skips after revealing the
+move. Wrong moves still keep the current cycle due and reset the stage.
+Correct assisted moves close that cycle and schedule a new independent cycle
+24 hours later. A Level 1 solve keeps the previous stage. Levels 2 and 3 leave
+it at zero. Requests with a successful attempt ID can explain that solution
+after the fact without changing its score or counting as hint use.
+
+### Explanation provider
+
+Stockfish supplies scores, recommendations, and candidate variations.
+ChessReplay generates the human-readable text using deterministic templates.
+The versioned context includes FEN, player color, original and canonical UCI
+moves, their matching saved evaluations and lines, source engine settings and
+version when available, and comparable centipawn loss. Scores retain the
+perspective of the player to move. Mate scores stay separate from centipawns.
+Legacy positions can omit evaluation details or a continuation.
+
+Levels 1 and 2 use PostgreSQL data only. Level 3 uses the existing version 1
+`--puzzle-json` protocol with operation `explain_facts` to validate and replay
+both lines through python-chess. It validates the returned facts, applies the
+existing subprocess limits, and uses the existing analyzer slot limit. There
+is no open transaction during execution. The worker and Stockfish are not
+needed for a hint on an already-generated puzzle.
+
+The Python component computes SAN, captures, promotion, castling, en passant,
+checks, checkmate, material change, and attacker/defender squares. The
+provider describes observable facts such as a capture in a saved line or an
+immediate mate. It does not infer a hanging piece, fork, pin, or a strategic
+cause from attack geometry. When evidence cannot explain the preference, it
+explicitly says so. Material points use conventional piece values. They are
+separate from the engine score. Replay shows at most eight legal half-moves.
+
+`ExplanationProvider` accepts this typed context and returns validated
+`ChessExplanation` v1. Nest injects `DeterministicExplanationProvider`. A future
+Ollama or OpenAI integration can provide another implementation behind that
+interface and validate it against the same source facts and output contract.
+Those integrations are separate tasks. ChessReplay currently needs no
+external AI service or API key. Explanation rendering is inexpensive, so it
+is regenerated on request without a cache or an additional queue.
+
+### Hint API and manual checks
+
+`POST /training/puzzles/:id/hints` accepts `{learnerId,cycleId,level}`. Use
+`cycleId: null` for a new puzzle. The 200 response contains `level` and
+`hintLevel` plus the content for that level:
+
+- Level 1: `from`.
+- Level 2: `from`, `to`, `move` in UCI, and `promotion` in UCI notation or null.
+- Level 3: `explanation` with SAN, structured centipawn or mate scores, a summary,
+  observations, a replayable continuation, and limitations.
+
+To explain a successful attempt, send `{learnerId,attemptId,level:3}` instead.
+Malformed payloads return 400, missing or ineligible resources return 404,
+stale or ineligible cycles return 409, and subprocess capacity, failure, and
+timeout use the existing sanitized 429, 502/503, and 504 responses.
+
+Reuse the identifiers from [Local verification](#local-verification) with a
+due or new puzzle:
+
+```sh
+for LEVEL in 1 2 3; do
+  curl -fsS "http://127.0.0.1:3000/training/puzzles/$PUZZLE_ID/hints" \
+    -H 'Content-Type: application/json' \
+    -d "{\"learnerId\":\"$LEARNER_ID\",\"cycleId\":$CYCLE_ID,\"level\":$LEVEL}"
+done
+```
+
+In the browser, request **Hint**, reload, and confirm the assistance level
+remains visible. Request **Show best move** and **Explain why**, then play
+the revealed move. The result should read **Assisted solution**. Solve a
+different puzzle independently and select **Explain why** after solving.
+Check **Attempt history** and the Dashboard to verify that the two solutions
+are classified separately.
+
+The API is intended for a trusted local environment. Public game analysis and
+review pages can reveal moves, and a learner UUID is not proof of identity.
+Normal scheduled training discloses hints only through this endpoint.
+Free practice retains its stateless move checker.
+
+### Explanation evaluation
+
+The reusable corpus in `analysis/tests/fixtures/explanation-positions.json`
+covers mate, material loss, fork-like and pin positions, defense, both sides,
+promotion, en passant, and insufficient or corrupt continuations. From the
+repository root:
+
+```sh
+(cd analysis && .venv/bin/pytest -q tests/test_move_facts.py)
+npm test
+npm run test:integration
+```
+
+Automated checks verify UCI and SAN, move legality, material changes, score
+perspective, hint disclosure, and the assistance transitions. For human
+review, read the explanation alongside the board, then judge clarity,
+educational value, and whether every claim follows from the reported facts.

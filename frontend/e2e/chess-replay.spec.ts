@@ -6,6 +6,7 @@ import {
   game,
   gameId,
   generation,
+  mateExplanation,
   pgn,
   puzzle,
   puzzleId,
@@ -92,6 +93,10 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
         json: { puzzles: [newTrainingPuzzle, dueTrainingPuzzle], nextCursor: null },
       });
     }
+    if (pathname === `/api/training/puzzles/${puzzleId}/hints`) {
+      expect(body).toEqual({ level: 3, learnerId: trainingLearner.id, attemptId: trainingCycle });
+      return route.fulfill({ json: { level: 3, hintLevel: 0, explanation: mateExplanation } });
+    }
     if (pathname === '/api/training/attempts') {
       if (
         typeof body !== 'object' ||
@@ -111,6 +116,7 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
           correct,
           outcome: correct ? 'CORRECT' : 'INCORRECT',
           attemptedAt: date,
+          hintLevel: 0,
           stage: correct ? 1 : 0,
           cycleId: trainingCycle,
           nextReviewAt: correct ? '2026-12-06T13:00:00.000Z' : date,
@@ -181,6 +187,13 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
   await expect(page.getByText(/Correct! You found/)).toBeVisible();
   await expect(page.getByText(/Next review:/)).toBeVisible();
   await expect(f7.locator('[data-piece="wQ"]')).toBeVisible();
+  await page.getByRole('button', { name: 'Explain why' }).click();
+  await expect(page.getByRole('heading', { name: 'Why this move?' })).toBeVisible();
+  await page.getByText('Replay verified line').click();
+  await page.getByRole('button', { name: 'Next replay move' }).click();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    await page.evaluate(() => innerWidth),
+  );
   expect(checks).toEqual(['h5h3', 'h5f7']);
   await page.getByRole('button', { name: /Next puzzle/ }).click();
   await expect(page.getByRole('group', { name: 'Chessboard, black at bottom' })).toBeVisible();

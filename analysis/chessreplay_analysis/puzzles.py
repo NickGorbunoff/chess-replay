@@ -7,6 +7,7 @@ import chess.engine
 
 from .cancellation import Cancellation
 from .engine import EngineFailure, Evaluation, open_stockfish, search
+from .move_facts import PositionFacts, explain_position
 from .pgn import InputError
 from .settings import AnalysisSettings, read_settings
 
@@ -117,7 +118,7 @@ def validate_puzzle(
 
 def puzzle_request(
     text: str, executable: str, cancellation: Cancellation | None = None
-) -> ValidatedPuzzle | RejectedPuzzle | MoveCheck:
+) -> ValidatedPuzzle | RejectedPuzzle | MoveCheck | PositionFacts:
     try:
         value: object = json.loads(text)
     except ValueError as error:
@@ -138,6 +139,11 @@ def puzzle_request(
         if board is None:
             raise InputError("Invalid puzzle position")
         return MoveCheck(legal_move(board, move) is not None)
+    if operation == "explain_facts":
+        board = board_from_fen(fen, color)
+        if board is None:
+            raise InputError("Invalid puzzle position")
+        return explain_position(board, value.get("played_line"), value.get("solution_line"))
     if operation != "validate_puzzle":
         raise InputError("Unknown puzzle operation")
 

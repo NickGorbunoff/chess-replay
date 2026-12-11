@@ -1,3 +1,5 @@
+import type { ChessExplanation } from '../api/contracts';
+
 export const gameId = '022cd4ef-6d63-4e8d-a02c-003f434c5f58';
 export const otherGameId = '96aad316-7664-48f0-acce-e08e53e48735';
 export const analysisId = 'c0d8e6e2-a8f7-4e12-8147-4a369742f64a';
@@ -74,12 +76,18 @@ export const trainingStats = {
   masteredPuzzles: 0,
   totalAttempts: 0,
   correctAttempts: 0,
+  correctUnassisted: 0,
+  correctAssisted: 0,
+  incorrectUnassisted: 0,
+  hintedCycles: 0,
+  hintRequests: 0,
   incorrectAttempts: 0,
   accuracy: null,
 };
 export const newTrainingPuzzle = {
   ...puzzle,
   availability: 'new',
+  hintLevel: 0,
   cycleId: null,
   stage: 0,
   nextReviewAt: null,
@@ -87,6 +95,7 @@ export const newTrainingPuzzle = {
 export const dueTrainingPuzzle = {
   ...blackPuzzle,
   availability: 'due',
+  hintLevel: 0,
   cycleId: trainingCycle,
   stage: 0,
   nextReviewAt: date,
@@ -110,3 +119,18 @@ export const generation = {
   rejections: [],
   nextAfterPly: null,
 };
+
+export const mateExplanation = {
+  version: 1,
+  provider: 'deterministic-v1',
+  summary: 'Qxf7# delivers checkmate immediately.',
+  perspective: 'WHITE',
+  played: { uci: 'h5h3', san: 'Qh3', evaluation: { kind: 'cp', value: 70, winning: null } },
+  solution: { uci: 'h5f7', san: 'Qxf7#', evaluation: { kind: 'mate', value: 1, winning: true } },
+  evaluation: 'From White’s perspective: +0.70 after Qh3; can force mate in 1 after Qxf7#.',
+  improvementCp: null,
+  observations: ['Qxf7# captures a pawn and delivers checkmate.'],
+  continuation: [{ uci: 'h5f7', san: 'Qxf7#' }],
+  takeaway: null,
+  limitations: [],
+} satisfies ChessExplanation;

@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'node:http';
-import { BadRequestException, Body, Controller, Get, HttpCode, HttpException, Post, Query, Res } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, HttpException, Param, Post, Query, Res } from '@nestjs/common';
 import { isUciMove } from '../analysis/analysis-contract.js';
 import { normalizeChessComUsername } from '../games/chesscom/chesscom.client.js';
 import { isRecord } from '../puzzles/puzzle-contract.js';
@@ -9,11 +9,13 @@ import { TrainingService } from './training.service.js';
 
 const errors: Record<TrainingError['code'], [number, string]> = {
   learner_not_found: [404, 'Learner not found'],
+  attempt_not_found: [404, 'Successful training attempt not found'],
   puzzle_not_found: [404, 'Training puzzle not found'],
   stale_cycle: [409, 'This review cycle has changed. Refresh your queue.'],
   review_not_due: [409, 'This puzzle is not due. Use practice mode to solve it early.'],
   idempotency_conflict: [409, 'This idempotency key already belongs to another submission.'],
   database_error: [503, 'Could not access or save training data'],
+  hint_cancelled: [503, 'The hint request was interrupted'],
 };
 
 function invalid(message: string): never {
@@ -64,6 +66,18 @@ async function respond<T>(operation: Promise<T>) {
   }
 }
 
+async function cancellable<T>(response: ServerResponse, operation: (signal: AbortSignal) => Promise<T>) {
+  const cancellation = new AbortController();
+  const cancel = () => cancellation.abort();
+  response.once('close', cancel);
+  if (response.destroyed) cancel();
+  try {
+    return await respond(operation(cancellation.signal));
+  } finally {
+    response.removeListener('close', cancel);
+  }
+}
+
 @Controller()
 export class TrainingController {
   constructor(private readonly training: TrainingService) {}
@@ -106,15 +120,21 @@ export class TrainingController {
       idempotencyKey: id(body.idempotencyKey, 'idempotencyKey'), move,
       cycleId: body.cycleId === null ? null : id(body.cycleId, 'cycleId'),
     };
-    const cancellation = new AbortController();
-    const cancel = () => cancellation.abort();
-    response.once('close', cancel);
-    if (response.destroyed) cancel();
-    try {
-      return await respond(this.training.submit(submission, cancellation.signal));
-    } finally {
-      response.removeListener('close', cancel);
-    }
+    return cancellable(response, (signal) => this.training.submit(submission, signal));
+  }
+
+  @Post('training/puzzles/:id/hints')
+  @HttpCode(200)
+  hint(@Param('id') puzzleId: string, @Body() input: unknown, @Res({ passthrough: true }) response: ServerResponse) {
+    const body = object(input);
+    const level = body.level;
+    if (level !== 1 && level !== 2 && level !== 3) invalid('level must be 1, 2, or 3');
+    const attemptId = body.attemptId === undefined ? undefined : id(body.attemptId, 'attemptId');
+    if (attemptId && (level !== 3 || body.cycleId !== undefined)) invalid('A completed attempt supports explanation only');
+    const cycle = { learnerId: id(body.learnerId, 'learnerId'), puzzleId: id(puzzleId, 'puzzleId'),
+      cycleId: attemptId || body.cycleId === null ? null : id(body.cycleId, 'cycleId') };
+    response.setHeader('Cache-Control', 'no-store');
+    return cancellable(response, (signal) => this.training.hint(cycle, level, signal, attemptId));
   }
 
   @Get('training/progress')
