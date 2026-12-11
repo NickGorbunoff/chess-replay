@@ -7,6 +7,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function readLegality(value: unknown): boolean {
-  if (isRecord(value) && value.version === puzzleVersion && typeof value.legal === 'boolean') return value.legal;
+  if (isRecord(value) && value.version === puzzleVersion && typeof value.legal === 'boolean')
+    return value.legal;
   throw new AnalyzerError('invalid_analyzer_output');
 }

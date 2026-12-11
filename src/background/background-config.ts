@@ -13,7 +13,8 @@ export function readBackgroundConfig(env = process.env) {
     throw new Error('REDIS_URL must be a Redis URL with a host');
   }
   const prefix = env.QUEUE_PREFIX ?? 'chessreplay';
-  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(prefix)) throw new Error('QUEUE_PREFIX must contain letters, numbers, underscores, or hyphens');
+  if (!/^[a-zA-Z0-9_-]{1,100}$/.test(prefix))
+    throw new Error('QUEUE_PREFIX must contain letters, numbers, underscores, or hyphens');
 
   return {
     redisUrl: url.href,

@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ChessComClient, ChessComError } from '../dist/games/chesscom/chesscom.client.js';
 
-const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/chesscom/${name}.json`, import.meta.url), 'utf8'));
+const fixture = (name) =>
+  JSON.parse(readFileSync(new URL(`./fixtures/chesscom/${name}.json`, import.meta.url), 'utf8'));
 const index = fixture('archives');
 const month = fixture('month');
 const [game] = month.games;
@@ -36,12 +37,19 @@ function expectCode(code, message) {
 test('loads and validates the archive index and monthly games with a normalized username', async () => {
   const { client, calls } = mockClient([index, month]);
 
-  assert.deepEqual(await client.getArchiveMonths('  MAPLE_Knight  '), ['2026/12', '2026/11', '2026/10']);
+  assert.deepEqual(await client.getArchiveMonths('  MAPLE_Knight  '), [
+    '2026/12',
+    '2026/11',
+    '2026/10',
+  ]);
   const games = await client.getMonthlyGames(' MAPLE_Knight ', '2026/11');
   assert.equal(games[0].white.username, player);
   assert.equal(games[0].black.username, 'river_bishop');
   assert.equal(games[0].pgn, game.pgn);
-  assert.deepEqual(calls.map(({ url }) => url), [`${playerUrl}/archives`, `${playerUrl}/2026/11`]);
+  assert.deepEqual(
+    calls.map(({ url }) => url),
+    [`${playerUrl}/archives`, `${playerUrl}/2026/11`],
+  );
   assert.equal(calls[0].init.headers.get('User-Agent'), userAgent);
   assert.equal(calls[0].init.headers.get('Accept'), 'application/json');
   assert.equal(calls[0].init.redirect, 'manual');
@@ -57,7 +65,12 @@ test('rejects invalid input without making an HTTP request', async () => {
 test('chooses the latest eligible game from unsorted data and breaks ties by source ID', async () => {
   const newer = { ...game, end_time: game.end_time + 10, time_class: 'blitz' };
   const lowerId = '12345678-0000-4000-8000-123456789abc';
-  const tied = { ...newer, uuid: lowerId, url: 'https://www.chess.com/game/live/789', time_class: 'bullet' };
+  const tied = {
+    ...newer,
+    uuid: lowerId,
+    url: 'https://www.chess.com/game/live/789',
+    time_class: 'bullet',
+  };
   const games = [newer, { ...game, end_time: game.end_time - 1 }, tied];
   for (const order of [games, games.toReversed()]) {
     const { client, calls } = mockClient([index, { games: order }]);
@@ -102,30 +115,50 @@ test('continues past empty and ineligible months and uses the canonical URL with
     black: game.white,
     url: 'http://chess.com/live/game/123456789/?ref=archive#game',
   };
-  const { client, calls } = mockClient([index, { games: [] }, { games: [{ ...game, time_class: 'daily' }] }, {
-    games: [withoutUuid],
-  }]);
+  const { client, calls } = mockClient([
+    index,
+    { games: [] },
+    { games: [{ ...game, time_class: 'daily' }] },
+    {
+      games: [withoutUuid],
+    },
+  ]);
 
   const result = await client.findLatestEligibleGame(player);
   assert.equal(result.kind, 'found');
   assert.equal(result.game.sourceUrl, 'https://www.chess.com/game/live/123456789');
   assert.equal(result.game.externalGameId, `url:${result.game.sourceUrl}`);
   assert.equal(result.game.blackUsername, player);
-  assert.deepEqual(calls.map(({ url }) => url), [
-    `${playerUrl}/archives`, `${playerUrl}/2026/12`, `${playerUrl}/2026/11`, `${playerUrl}/2026/10`,
-  ]);
+  assert.deepEqual(
+    calls.map(({ url }) => url),
+    [
+      `${playerUrl}/archives`,
+      `${playerUrl}/2026/12`,
+      `${playerUrl}/2026/11`,
+      `${playerUrl}/2026/10`,
+    ],
+  );
 });
 
 test('distinguishes an empty or exhausted archive index from a scan stopped at the limit', async () => {
   const empty = mockClient([{ archives: [] }]);
-  assert.deepEqual(await empty.client.findLatestEligibleGame(player), { kind: 'no_eligible_games' });
+  assert.deepEqual(await empty.client.findLatestEligibleGame(player), {
+    kind: 'no_eligible_games',
+  });
   assert.equal(empty.calls.length, 1);
 
-  const exhausted = mockClient([{ archives: [index.archives[0]] }, { games: [] }], { maxArchives: 1 });
-  assert.deepEqual(await exhausted.client.findLatestEligibleGame(player), { kind: 'no_eligible_games' });
+  const exhausted = mockClient([{ archives: [index.archives[0]] }, { games: [] }], {
+    maxArchives: 1,
+  });
+  assert.deepEqual(await exhausted.client.findLatestEligibleGame(player), {
+    kind: 'no_eligible_games',
+  });
 
   const limited = mockClient([index, { games: [] }], { maxArchives: 1 });
-  await assert.rejects(limited.client.findLatestEligibleGame(player), expectCode('archive_scan_limit_reached'));
+  await assert.rejects(
+    limited.client.findLatestEligibleGame(player),
+    expectCode('archive_scan_limit_reached'),
+  );
   assert.equal(limited.calls.length, 2);
 });
 
@@ -138,7 +171,10 @@ test('rejects malformed or unexpected upstream payloads', async () => {
     { archives: ['https://api.chess.com/pub/player/other/games/2026/11'] },
   ];
   for (const response of invalidIndexes) {
-    await assert.rejects(mockClient([response]).client.getArchiveMonths(player), expectCode('invalid_upstream_response'));
+    await assert.rejects(
+      mockClient([response]).client.getArchiveMonths(player),
+      expectCode('invalid_upstream_response'),
+    );
   }
 
   const invalidMonths = [
@@ -150,72 +186,121 @@ test('rejects malformed or unexpected upstream payloads', async () => {
     { games: [{ ...game, url: 'https://example.test/game/live/789' }] },
   ];
   for (const response of invalidMonths) {
-    await assert.rejects(mockClient([response]).client.getMonthlyGames(player, '2026/11'),
-      expectCode('invalid_upstream_response'));
+    await assert.rejects(
+      mockClient([response]).client.getMonthlyGames(player, '2026/11'),
+      expectCode('invalid_upstream_response'),
+    );
   }
 });
 
 test('distinguishes an index 404, a missing listed archive, rate limiting, and upstream 5xx', async () => {
-  const indexErrors = [[404, 'player_not_found'], [429, 'rate_limited'], [503, 'upstream_server_error']];
+  const indexErrors = [
+    [404, 'player_not_found'],
+    [429, 'rate_limited'],
+    [503, 'upstream_server_error'],
+  ];
   for (const [status, code] of indexErrors) {
     const { client } = mockClient([new Response(null, { status })]);
     await assert.rejects(client.findLatestEligibleGame(player), expectCode(code));
   }
 
   const { client, calls } = mockClient([index, new Response(null, { status: 404 })]);
-  await assert.rejects(client.findLatestEligibleGame(player), expectCode('upstream_http_error', /404/));
+  await assert.rejects(
+    client.findLatestEligibleGame(player),
+    expectCode('upstream_http_error', /404/),
+  );
   assert.equal(calls.length, 2);
 });
 
 test('reports network errors with their original cause', async () => {
   const failure = new TypeError('fetch failed');
-  const { client } = mockClient([() => { throw failure; }]);
+  const { client } = mockClient([
+    () => {
+      throw failure;
+    },
+  ]);
   await assert.rejects(client.getArchiveMonths(player), (error) => {
     expectCode('network_error')(error);
     return error.cause === failure;
   });
 });
 
-test('aborts a slow response body at the per-request timeout', async () => {
-  const { client } = mockClient([({ signal }) => new Response(new ReadableStream({
-    start(controller) {
-      void delay(1_000, undefined, { signal }).then(
-        () => controller.close(),
-        (error) => controller.error(error),
-      );
+test('preserves the HTTP error and keeps the request queue open if cancelling a body fails', async () => {
+  const failure = new Error('body cancellation failed');
+  const body = new ReadableStream({
+    cancel() {
+      throw failure;
     },
-  }))], { requestTimeoutMs: 20, deadlineMs: 1_000 });
+  });
+  const { client } = mockClient([new Response(body, { status: 429 }), index]);
+  await assert.rejects(client.getArchiveMonths(player), (error) => {
+    expectCode('rate_limited')(error);
+    return error.cause === failure;
+  });
+  assert.ok((await client.getArchiveMonths(player)).length > 0);
+});
 
-  await assert.rejects(client.getArchiveMonths(player), expectCode('request_timeout', /request timed out/));
+test('aborts a slow response body at the per-request timeout', async () => {
+  const { client } = mockClient(
+    [
+      ({ signal }) =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              void delay(1_000, undefined, { signal }).then(
+                () => controller.close(),
+                (error) => controller.error(error),
+              );
+            },
+          }),
+        ),
+    ],
+    { requestTimeoutMs: 20, deadlineMs: 1_000 },
+  );
+
+  await assert.rejects(
+    client.getArchiveMonths(player),
+    expectCode('request_timeout', /request timed out/),
+  );
 });
 
 test('uses one deadline for the index and sequential monthly requests', async () => {
   let indexSignal;
-  const { client, calls } = mockClient([
-    async ({ signal }) => {
-      await delay(15);
-      indexSignal = signal;
-      return Response.json(index);
-    },
-    ({ signal }) => {
-      assert.equal(indexSignal?.aborted, false);
-      return delay(1_000, undefined, { signal });
-    },
-    { games: [] },
-  ], { requestTimeoutMs: 1_000, deadlineMs: 120 });
+  const { client, calls } = mockClient(
+    [
+      async ({ signal }) => {
+        await delay(15);
+        indexSignal = signal;
+        return Response.json(index);
+      },
+      ({ signal }) => {
+        assert.equal(indexSignal?.aborted, false);
+        return delay(1_000, undefined, { signal });
+      },
+      { games: [] },
+    ],
+    { requestTimeoutMs: 1_000, deadlineMs: 120 },
+  );
 
-  await assert.rejects(client.findLatestEligibleGame(player), expectCode('request_timeout', /overall deadline/));
+  await assert.rejects(
+    client.findLatestEligibleGame(player),
+    expectCode('request_timeout', /overall deadline/),
+  );
   assert.equal(calls.length, 2);
   assert.equal(indexSignal.aborted, true);
 });
 
 test('returns only games from fully read archives when the overall deadline interrupts a batch', async () => {
-  const { client } = mockClient([
-    index, month, ({ signal }) => delay(1_000, undefined, { signal }),
-  ], { requestTimeoutMs: 1_000, deadlineMs: 100 });
+  const { client } = mockClient(
+    [index, month, ({ signal }) => delay(1_000, undefined, { signal })],
+    { requestTimeoutMs: 1_000, deadlineMs: 100 },
+  );
   const result = await client.findRecentEligibleGames(player, 2);
   assert.equal(result.scanStatus, 'deadline_reached');
-  assert.deepEqual(result.games.map((game) => game.externalGameId), [game.uuid.toLowerCase()]);
+  assert.deepEqual(
+    result.games.map((game) => game.externalGameId),
+    [game.uuid.toLowerCase()],
+  );
 });
 
 test('serializes archive requests across simultaneous scans on the same client', async () => {
@@ -235,7 +320,9 @@ test('serializes archive requests across simultaneous scans on the same client',
   ]);
   assert.equal(peak, 1);
   assert.equal(requests.length, 4);
-  assert.ok(results.every((result) => result.scanStatus === 'complete' && result.games.length === 1));
+  assert.ok(
+    results.every((result) => result.scanStatus === 'complete' && result.games.length === 1),
+  );
 });
 
 test('skips unfinished and contradictory PGNs and finds a completed game with trailing comments', async () => {
@@ -247,7 +334,10 @@ test('skips unfinished and contradictory PGNs and finds a completed game with tr
     { ...game, end_time: undefined },
     { ...game, end_time: 0 },
   ];
-  const completed = { ...game, pgn: game.pgn + '{The result stands. *}\n; trailing note\n% metadata\n' };
+  const completed = {
+    ...game,
+    pgn: game.pgn + '{The result stands. *}\n; trailing note\n% metadata\n',
+  };
   const { client, calls } = mockClient([index, { games }, { games: [completed] }]);
   const result = await client.findRecentEligibleGames(player, 1);
   assert.equal(result.scanStatus, 'complete');
@@ -256,17 +346,32 @@ test('skips unfinished and contradictory PGNs and finds a completed game with tr
 
   const allUnfinished = mockClient([{ archives: [index.archives[0]] }, { games }]);
   assert.deepEqual(await allUnfinished.client.findRecentEligibleGames(player, 1), {
-    games: [], scanStatus: 'complete',
+    games: [],
+    scanStatus: 'complete',
   });
 });
 
 test('one archive uses one slot per canonical game and prefers its UUID', async () => {
-  const older = { ...game, uuid: undefined, url: 'https://www.chess.com/game/live/902', end_time: game.end_time - 1 };
-  const alias = { ...game, uuid: undefined, url: 'http://chess.com/live/game/123456789?ref=archive' };
-  for (const duplicates of [[alias, game], [game, alias]]) {
+  const older = {
+    ...game,
+    uuid: undefined,
+    url: 'https://www.chess.com/game/live/902',
+    end_time: game.end_time - 1,
+  };
+  const alias = {
+    ...game,
+    uuid: undefined,
+    url: 'http://chess.com/live/game/123456789?ref=archive',
+  };
+  for (const duplicates of [
+    [alias, game],
+    [game, alias],
+  ]) {
     const { client } = mockClient([index, { games: [...duplicates, older] }]);
     const { games } = await client.findRecentEligibleGames(player, 2);
-    assert.deepEqual(games.map(({ externalGameId }) => externalGameId),
-      [game.uuid.toLowerCase(), `url:${older.url}`]);
+    assert.deepEqual(
+      games.map(({ externalGameId }) => externalGameId),
+      [game.uuid.toLowerCase(), `url:${older.url}`],
+    );
   }
 });

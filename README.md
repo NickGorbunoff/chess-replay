@@ -117,11 +117,37 @@ references identify the shipped versions. The full license review is a separate 
 
 ```sh
 docker compose config --quiet
+npm ci
 npm run prisma:validate
+npm run lint
+npm run format:check
+npm run typecheck
 npm test
 ```
 
-`npm test` generates the Prisma client, compiles TypeScript, and runs the health tests and mocked Chess.com client tests. Run `npm run test:integration` for repository and REST API tests against PostgreSQL. Those API tests replace Chess.com HTTP responses with fixtures.
+Use `npm run lint:fix` for ESLint fixes and `npm run format` to apply
+Prettier to backend TypeScript, JavaScript tests, and selected project configs.
+The lint and type-check scripts generate the Prisma client on a clean checkout.
+`npm run typecheck` checks the backend without emitting application JavaScript.
+`npm test` generates Prisma, compiles TypeScript, and runs the unit tests, including
+the lint configuration test. CI runs lint and formatting in `checks` and uses
+the test build to check TypeScript and generate Prisma once.
+
+The backend uses type-aware ESLint for TypeScript and syntax-level rules for
+JavaScript tests. Type-only imports must preserve class tokens for NestJS
+injection and decorator metadata. The generated Prisma client and historical
+migrations are excluded from formatting and linting. TypeScript checks indexed
+access and distinguishes omitted optional fields from explicit `undefined`.
+`strict` already enables `noImplicitAny`, `strictNullChecks`, and
+`useUnknownInCatchVariables`.
+
+The linter detects common unsafe type and Promise operations, unused code, and
+empty blocks, including catches and block-bodied rejection callbacks that only
+contain comments. Review must still confirm that recovery is meaningful, causes
+are preserved, and errors are reported once without sensitive data.
+See [worker verification](#reproduce-the-ci-checks-locally) for Python, real
+Stockfish, and PostgreSQL/Redis checks, and [frontend verification](#build-and-test)
+for the browser and frontend checks.
 
 ### PostgreSQL and Redis integration tests
 

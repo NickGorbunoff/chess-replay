@@ -13,9 +13,10 @@ import { ImportGames } from './import-games.js';
     ImportGames,
     {
       provide: ChessComClient,
-      useFactory: () => new ChessComClient({
-        userAgent: process.env.CHESSCOM_USER_AGENT ?? 'ChessReplay/0.1',
-      }),
+      useFactory: () =>
+        new ChessComClient({
+          userAgent: process.env.CHESSCOM_USER_AGENT ?? 'ChessReplay/0.1',
+        }),
     },
   ],
   exports: [GamesRepository],

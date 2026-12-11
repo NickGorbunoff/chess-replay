@@ -81,6 +81,13 @@ jobs:
       - name: Check TypeScript and run Node.js tests
         run: npm test
 
+      - name: Lint backend
+        # npm test already generated the Prisma client and compiled the app.
+        run: npm --ignore-scripts run lint
+
+      - name: Check backend formatting
+        run: npm run format:check
+
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'

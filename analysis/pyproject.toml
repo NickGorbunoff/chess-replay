@@ -26,7 +26,7 @@ target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
+select = ["E", "F", "I", "UP", "S110", "S112"]
 
 [tool.mypy]
 python_version = "3.14"

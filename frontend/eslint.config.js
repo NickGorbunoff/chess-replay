@@ -12,6 +12,20 @@ export default ts.config(
     rules: {
       'react-hooks/rules-of-hooks': 'error',
       'react-hooks/exhaustive-deps': 'error',
+      'no-useless-catch': 'error',
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'CatchClause > BlockStatement[body.length=0]',
+          message: 'Handle or propagate the caught error.',
+        },
+        {
+          selector:
+            'CallExpression[callee.property.name="catch"] > :function.arguments > BlockStatement[body.length=0], ' +
+            'CallExpression[callee.property.name="then"] > :function.arguments:nth-child(2) > BlockStatement[body.length=0]',
+          message: 'Handle or propagate the Promise rejection.',
+        },
+      ],
     },
   },
 );

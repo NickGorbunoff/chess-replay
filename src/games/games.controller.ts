@@ -1,6 +1,15 @@
 import {
-  BadRequestException, Body, Controller, Get, HttpCode, HttpException, NotFoundException,
-  Param, Post, Query, ServiceUnavailableException,
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpException,
+  NotFoundException,
+  Param,
+  Post,
+  Query,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ChessComError, normalizeChessComUsername } from './chesscom/chesscom.client.js';
 import { GameIdentityConflictError, GamesRepository, type GameCursor } from './games.repository.js';
@@ -25,7 +34,8 @@ function invalidInput(message: string): BadRequestException {
 
 function readUsername(value: unknown): string {
   const username = normalizeChessComUsername(value);
-  if (!username) throw invalidInput('username must contain only letters, digits, underscores, or hyphens');
+  if (!username)
+    throw invalidInput('username must contain only letters, digits, underscores, or hyphens');
   return username;
 }
 
@@ -43,7 +53,12 @@ function readImportRequest(body: unknown): { username: string; limit: number } {
 
 function readPageSize(value: unknown): number {
   if (value === undefined) return 20;
-  if (typeof value !== 'string' || !/^[0-9]{1,3}$/.test(value) || Number(value) < 1 || Number(value) > 100) {
+  if (
+    typeof value !== 'string' ||
+    !/^[0-9]{1,3}$/.test(value) ||
+    Number(value) < 1 ||
+    Number(value) > 100
+  ) {
     throw invalidInput('limit must be an integer from 1 to 100');
   }
   return Number(value);
@@ -57,17 +72,20 @@ function readCursor(value: unknown): GameCursor | undefined {
   const bytes = Buffer.from(value, 'base64url');
   if (bytes.toString('base64url') !== value) throw error;
   const [timestamp, id, ...extra] = bytes.toString('utf8').split('|');
+  if (!timestamp || extra.length || !id || !uuidPattern.test(id)) throw error;
   const endedAt = new Date(timestamp);
-  if (extra.length || !id || !uuidPattern.test(id) ||
-      !Number.isFinite(endedAt.getTime()) || endedAt.toISOString() !== timestamp) throw error;
+  if (!Number.isFinite(endedAt.getTime()) || endedAt.toISOString() !== timestamp) throw error;
   return { endedAt, id };
 }
 
 async function readDatabase<T>(query: Promise<T>): Promise<T> {
   try {
     return await query;
-  } catch {
-    throw new ServiceUnavailableException({ code: 'database_error', message: 'Could not read stored games' });
+  } catch (error) {
+    throw new ServiceUnavailableException(
+      { code: 'database_error', message: 'Could not read stored games' },
+      { cause: error },
+    );
   }
 }
 
@@ -91,11 +109,14 @@ export class GamesController {
       }
       if (error instanceof ImportPersistenceError) {
         if (error.cause instanceof GameIdentityConflictError) {
-          throw new HttpException({
-            code: 'game_identity_conflict',
-            message: error.cause.message,
-            progress: error.progress,
-          }, 409);
+          throw new HttpException(
+            {
+              code: 'game_identity_conflict',
+              message: error.cause.message,
+              progress: error.progress,
+            },
+            409,
+          );
         }
         throw new ServiceUnavailableException({
           code: 'database_error',
@@ -115,7 +136,9 @@ export class GamesController {
     const { games, next } = await readDatabase(this.games.list(limit, username, cursor));
     return {
       games,
-      nextCursor: next ? Buffer.from(`${next.endedAt.toISOString()}|${next.id}`).toString('base64url') : null,
+      nextCursor: next
+        ? Buffer.from(`${next.endedAt.toISOString()}|${next.id}`).toString('base64url')
+        : null,
     };
   }
 

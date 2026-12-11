@@ -3,7 +3,12 @@ import { Injectable } from '@nestjs/common';
 import { canRetry } from '../background/job.js';
 import { DatabaseService } from '../database/database.service.js';
 import { Prisma, type AnalysisScope as DbScope } from '../generated/prisma/client.js';
-import { type AnalysisScope, type AnalysisSettings, type AnalyzerResult, contractVersion } from './analysis-contract.js';
+import { type AnalysisScope, type AnalysisSettings, type AnalyzerResult, type MistakeCandidate, type TrainingAssessment, contractVersion } from './analysis-contract.js';
+
+// Persistence can still write legacy candidates without a saved training assessment.
+type PersistableAnalysis = Omit<AnalyzerResult, 'mistakes'> & {
+  mistakes: (Omit<MistakeCandidate, 'training'> & { training?: TrainingAssessment })[];
+};
 
 const scopes: Record<AnalysisScope, DbScope> = { both: 'BOTH', white: 'WHITE', black: 'BLACK' };
 
@@ -74,7 +79,7 @@ export class AnalysisRepository {
   }
 
   async complete(transaction: Prisma.TransactionClient, id: string, attemptId: string,
-    result: AnalyzerResult, durationMs: number, engineIdentity: string): Promise<boolean> {
+    result: PersistableAnalysis, durationMs: number, engineIdentity: string): Promise<boolean> {
     const { count } = await transaction.analysis.updateMany({
       where: { id, attemptId, status: 'RUNNING' },
       data: {

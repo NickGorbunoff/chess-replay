@@ -38,7 +38,7 @@ async function hashExecutable(path: string): Promise<string> {
 export class PythonAnalyzer implements OnModuleDestroy {
   readonly config = readAnalysisConfig();
   private readonly shutdown = new AbortController();
-  private cachedEngine?: { stamp: string; identity: Promise<string> };
+  private cachedEngine: { stamp: string; identity: Promise<string> } | undefined;
 
   onModuleDestroy() {
     this.shutdown.abort();
@@ -95,9 +95,10 @@ export class PythonAnalyzer implements OnModuleDestroy {
     if (signal.aborted) throw new AnalyzerError('analysis_cancelled');
     const output = await this.execute('--puzzle-json', target?.executable, JSON.stringify(request), signal);
     try {
-      return JSON.parse(output);
-    } catch {
-      throw new AnalyzerError('invalid_analyzer_output');
+      const payload: unknown = JSON.parse(output);
+      return payload;
+    } catch (error) {
+      throw new AnalyzerError('invalid_analyzer_output', { cause: error });
     }
   }
 
@@ -124,7 +125,7 @@ export class PythonAnalyzer implements OnModuleDestroy {
       let fallback: NodeJS.Timeout | undefined;
       let groupSignaled = false;
 
-      const killGroup = () => {
+      const killGroup = (): AnalyzerError | undefined => {
         if (child.pid === undefined || groupSignaled) return;
         try {
           process.kill(-child.pid, 'SIGKILL');
@@ -132,6 +133,7 @@ export class PythonAnalyzer implements OnModuleDestroy {
         } catch (error) {
           if (!hasErrorCode(error, 'ESRCH')) return new AnalyzerError('analyzer_failed', { cause: error });
         }
+        return undefined;
       };
 
       const forceStop = () => {
@@ -198,8 +200,8 @@ export class PythonAnalyzer implements OnModuleDestroy {
         }
         try {
           accept(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(stdout)));
-        } catch {
-          reject(new AnalyzerError('invalid_analyzer_output'));
+        } catch (error) {
+          reject(new AnalyzerError('invalid_analyzer_output', { cause: error }));
         }
       });
 

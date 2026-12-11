@@ -12,6 +12,13 @@
     "app:logs": "docker compose logs -f",
     "app:status": "docker compose ps -a",
     "app:build": "docker compose build",
+    "prelint": "npm run prisma:generate",
+    "lint": "eslint 'src/**/*.ts' prisma.config.ts 'test/**/*.{js,cjs}' eslint.config.js",
+    "lint:fix": "npm run lint -- --fix",
+    "format": "prettier --write 'src/**/*.ts' 'test/**/*.{js,cjs}' prisma.config.ts tsconfig.json eslint.config.js .prettierrc.json package.json",
+    "format:check": "prettier --check 'src/**/*.ts' 'test/**/*.{js,cjs}' prisma.config.ts tsconfig.json eslint.config.js .prettierrc.json package.json",
+    "pretypecheck": "npm run prisma:generate",
+    "typecheck": "tsc --noEmit",
     "prisma:generate": "prisma generate",
     "prisma:validate": "prisma validate",
     "prebuild": "npm run prisma:generate",
@@ -22,7 +29,7 @@
     "predev": "npm run build -- --noEmitOnError",
     "dev": "sh scripts/dev.sh",
     "pretest": "npm run build",
-    "test": "node --test test/health.test.js test/chesscom.client.test.js test/python-analyzer.test.js test/training.schedule.test.js test/background.test.js test/explanation.test.js",
+    "test": "node --test test/health.test.js test/chesscom.client.test.js test/python-analyzer.test.js test/training.schedule.test.js test/background.test.js test/explanation.test.js test/lint-config.test.js",
     "pretest:integration": "docker compose up -d --wait postgres-test redis-test && npm run build",
     "test:integration": "node --env-file-if-exists=.env --test test/games.integration.test.js"
   },
@@ -39,9 +46,14 @@
     "rxjs": "^7.8.2"
   },
   "devDependencies": {
+    "@eslint/js": "10.0.1",
     "@types/node": "^24.0.0",
+    "eslint": "10.17.0",
+    "globals": "17.15.0",
+    "prettier": "3.10.2",
     "prisma": "7.10.1",
-    "typescript": "^6.0.0"
+    "typescript": "^6.0.0",
+    "typescript-eslint": "8.75.0"
   },
   "type": "module",
   "overrides": {

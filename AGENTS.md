@@ -1,37 +1,39 @@
-# ChessReplay development conventions
+# ChessReplay engineering standards
 
-- Keep a backend-first modular monolith. Organize features by capability and keep HTTP handlers, use cases, and external I/O responsibilities clear.
-- Use strict TypeScript and Nest dependency injection. Introduce shared abstractions when concrete callers need them.
-- Validate request, configuration, and provider data at their boundaries. Keep credentials in environment variables and omit them from logs, responses, fixtures, and commits.
-- Handle or rethrow errors in every JavaScript or TypeScript `catch`. A comment or an empty statement is not error handling.
-- Use PostgreSQL constraints for data invariants. Commit reviewable Prisma migrations with future schema changes. Keep generated clients out of source control.
-- Use deterministic fixtures or stubs for external services. Test HTTP contracts at the HTTP boundary and verify database behavior against PostgreSQL when it matters.
-- Use Node.js 24 LTS and npm. Update the lockfile with dependency changes. See the README for verification commands.
+## Repository architecture
 
-## Python analysis
+- Keep one backend-first modular monolith with separate NestJS API and worker entry points. PostgreSQL and Prisma own durable state. Redis and BullMQ deliver background jobs.
+- Keep the Python 3.14 analyzer independent of NestJS and PostgreSQL. Stockfish remains authoritative. The deterministic explanation provider uses saved engine evidence and verified move facts.
+- Keep the React/Vite app and its npm lockfile in `frontend/`. Put app navigation and player selection in `src/app/`, page state in `src/features/`, chess helpers in `src/chess/`, and validated HTTP contracts in `src/api/`.
+- Use Docker Compose for the full application and isolated test services. Keep the frontend API same-origin in development and in the Nginx image.
 
-- Use Python 3.14 in an isolated `analysis/.venv`. Keep dependencies and tool configuration in `analysis/pyproject.toml` and update the constraints file when changing dependencies.
-- Keep the analyzer CLI independent of NestJS and PostgreSQL. Use type hints and dataclasses for analysis results. Keep stdout reserved for versioned JSON and send diagnostics to stderr.
-- Run Ruff, mypy, and pytest from `analysis/`. Keep unit tests independent of Stockfish and mark real-engine tests with `integration`.
+## Mandatory coding standards
 
-## React frontend
+- Prefer simple, readable changes within the existing module boundaries. Use Node.js 24 LTS and npm with committed lockfiles.
+- Use strict TypeScript. Avoid explicit `any`, unsafe narrowing casts, and non-null assertions. Treat untrusted values as `unknown` and validate them with runtime checks. Preserve runtime imports needed for NestJS injection and decorators.
+- Await or explicitly handle asynchronous work. Keep promises accounted for across callbacks, abort signals, and shutdown. A comment or empty handler is never error handling.
+- Recover explicitly, propagate, or log useful context once. Preserve the original cause when wrapping failures. Remove unused imports and dead code. Never bypass linting, type checking, or tests to make checks pass.
 
-- Keep the Vite app in `frontend/` with its own npm lockfile. Use Node.js 24 and run `npm ci` there.
-- Put page state in `src/features/`, shared navigation and player selection in `src/app/`, chess logic in `src/chess/`, and typed fetch and response validation in `src/api/`. Use React Router for routes, react-chessboard for rendering, and chess.js for PGN/FEN and local legality.
-- Keep the browser API URL same-origin through Vite's development proxy or the production reverse proxy. See the README for `VITE_API_BASE_URL`, `API_PROXY_TARGET`, local startup, build, and tablet access. Treat every `VITE_*` value as public.
-- Keep training queues and attempt responses free of solutions and let the API decide correctness. Return hint content only on explicit request after recording assistance or verifying a completed attempt. Abort stale reads, guard simultaneous posts, and keep public player selection and session counts distinct from accounts and persistent progress.
-- Run lint, formatting, TypeScript, Vitest, production build, and Playwright from `frontend/` using the README commands. Mock HTTP in automated frontend tests and use an isolated database for real-data smoke tests.
+## Architecture and reliability
 
-## AI-assisted development
+- Keep controllers thin, use cases independent of HTTP, and Prisma queries in persistence code. Use database constraints for invariants and commit reviewable migrations. Keep the generated client out of Git.
+- Keep external requests and expensive analysis outside database transactions. Assume job delivery can repeat. Preserve idempotency, transactional consistency, worker recovery, and graceful cleanup of child processes, streams, and connections.
+- Preserve original PGN and the documented Chess.com game identity. Keep games independent of learners. Treat ambiguity in saved engine evidence as a reason to show a review exercise or qualify an explanation.
+- Keep answers out of training queue and attempt responses. Return hints only after recording assistance or verifying an attempt. In the frontend, abort stale reads and guard simultaneous submissions.
 
-- Keep changes within the currently approved task. Ask before proceeding to the next milestone or taking destructive actions.
-- Read relevant project code before editing. Preserve existing behavior and avoid speculative dependencies, infrastructure, and refactors.
-- Run the relevant checks, report results and gaps, and explain decisions that affect correctness or maintainability.
+## Security
 
-## Approved product decisions
+- Validate configuration, HTTP input, provider responses, job payloads, and subprocess output at their boundaries. Reserve Python stdout for versioned JSON and use stderr for diagnostics.
+- Keep secrets out of Git, logs, responses, and fixtures. Preserve resource limits and loopback-only infrastructure defaults. Treat all `VITE_*` values as public and Chess.com usernames as public profile selection.
 
-- The first import milestone will save one eligible game. The MVP will import up to 20 recent completed standard chess games in rapid, blitz, and bullet.
-- Prefer Chess.com's game UUID. Document the fallback for missing UUIDs when implementing source identity and enforce uniqueness in PostgreSQL.
-- Preserve original PGN and relevant source metadata. Keep Game independent of Learner and training progress.
-- Distinguish an exhausted search with no eligible game from upstream errors and incomplete scans.
-- Redis, BullMQ, Stockfish, authentication, and frontend work are outside the first import milestone.
+## Testing
+
+- Cover new behavior, bugs, failures, and concurrency as applicable. Use deterministic fixtures and mocked external HTTP. Preserve real PostgreSQL and Redis integration tests with isolated test resources. Automated tests must never write to the development database.
+- Use Python 3.14 in `analysis/.venv` and keep dependencies pinned by `analysis/constraints.txt`. Mark real-engine pytest cases with `integration`. Keep frontend tests independent of live HTTP.
+- Run the applicable commands in [README.md](README.md#checks). For backend changes, start with `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm test`. Run integration tests for persistence or background behavior. Report skipped or blocked checks explicitly.
+
+## Agent workflow
+
+- Read applicable instructions, code, tests, and contracts before editing. Stay within the approved task and avoid speculative abstractions or dependencies.
+- Explain significant decisions and report unresolved issues. Ask before starting the next task or making destructive changes.
+- Never push directly to `main`. Get explicit approval before committing, pushing, merging, creating releases, or modifying repository protection or required checks.
