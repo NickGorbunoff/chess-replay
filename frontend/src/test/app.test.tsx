@@ -146,24 +146,102 @@ describe('Dashboard and games', () => {
     expect(localStorage.getItem('chessreplay.player')).toBeNull();
   });
 
-  it('offers training for the owner of exercises from a single-side analysis', async () => {
-    const blackAnalysis = { ...analysis, scope: 'BLACK' };
-    const { user } = start(`/games/${gameId}`, (url, init) => {
+  it.each([
+    { reviewCount: 1, title: 'Train as @opponent →', heading: 'No puzzles due or new' },
+    {
+      reviewCount: 2,
+      title: 'Train as @opponent in free practice →',
+      heading: 'No review exercises',
+    },
+  ])(
+    'offers the correct training mode to the exercise owner (%j)',
+    async ({ reviewCount, title, heading }) => {
+      const blackAnalysis = { ...analysis, scope: 'BLACK' };
+      const { user } = start(`/games/${gameId}`, (url, init) => {
+        if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
+        if (url.pathname.endsWith('/analyses')) return [blackAnalysis];
+        if (url.pathname === `/api/analyses/${analysisId}`)
+          return { ...blackAnalysis, mistakes: [] };
+        if (url.pathname.endsWith('/puzzle-generations')) return [{ ...generation, reviewCount }];
+        if (url.pathname === '/api/learners') {
+          expect(init?.body).toContain('"username":"opponent"');
+          return { ...trainingLearner, username: 'opponent' };
+        }
+        if (url.pathname === '/api/training/queue') return { puzzles: [], nextCursor: null };
+        if (url.pathname === '/api/puzzles') {
+          expect(url.searchParams.get('username')).toBe('opponent');
+          expect(url.searchParams.get('mode')).toBe('review');
+          return { puzzles: [], nextCursor: null };
+        }
+        throw new Error(`Unexpected request: ${url.pathname}`);
+      });
+      await user.click(await screen.findByRole('button', { name: title }));
+      expect(await screen.findByRole('heading', { name: heading })).toBeVisible();
+      expect(localStorage.getItem('chessreplay.player')).toBe('opponent');
+    },
+  );
+
+  it.each([
+    { limit: 1, afterPly: 0, nextAfterPly: 6 },
+    { limit: 1, afterPly: 0, nextAfterPly: null },
+    { limit: 0, afterPly: 6, nextAfterPly: null },
+  ])('offers full generation after a completed partial operation (%j)', async (range) => {
+    const { user, fetcher } = start(`/games/${gameId}`, (url, init) => {
       if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
-      if (url.pathname.endsWith('/analyses')) return [blackAnalysis];
-      if (url.pathname === `/api/analyses/${analysisId}`) return { ...blackAnalysis, mistakes: [] };
-      if (url.pathname.endsWith('/puzzle-generations')) return [generation];
-      if (url.pathname === '/api/learners') {
-        expect(init?.body).toContain('"username":"opponent"');
-        return { ...trainingLearner, username: 'opponent' };
-      }
-      if (url.pathname === '/api/training/queue') return { puzzles: [], nextCursor: null };
-      throw new Error(`Unexpected request: ${url.pathname}`);
+      if (url.pathname.endsWith('/analyses')) return [analysis];
+      if (url.pathname === `/api/analyses/${analysisId}`) return { ...analysis, mistakes: [] };
+      if (url.pathname.endsWith('/puzzle-generations')) return [{ ...generation, ...range }];
+      expect(url.pathname).toBe(`/api/analyses/${analysisId}/puzzles/generate`);
+      expect(init?.body).toBe('{"all":true}');
+      return generation;
     });
-    await user.click(await screen.findByRole('button', { name: /Train as @opponent/ }));
-    expect(await screen.findByRole('heading', { name: 'No puzzles due or new' })).toBeVisible();
-    expect(localStorage.getItem('chessreplay.player')).toBe('opponent');
+    await user.click(await screen.findByRole('button', { name: 'Generate exercises' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Generate exercises' })).toBeNull(),
+    );
+    expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/puzzles/generate'))).toHaveLength(1);
   });
+
+  it.each(['COMPLETED', 'RUNNING'])(
+    'retains the historical full generation (%s)',
+    async (status) => {
+      start(`/games/${gameId}`, (url) => {
+        const full = { ...generation, status };
+        if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
+        if (url.pathname.endsWith('/analyses')) return [analysis];
+        if (url.pathname.endsWith('/puzzle-generations'))
+          return [{ ...generation, limit: 1 }, full];
+        if (url.pathname === `/api/analyses/${analysisId}`) return { ...analysis, mistakes: [] };
+        return full;
+      });
+      expect(await screen.findByText(`Generation ${status.toLowerCase()}.`)).toBeVisible();
+      expect(screen.queryByRole('button', { name: 'Generate exercises' })).toBeNull();
+    },
+  );
+
+  it.each([
+    { reviewCount: 0, scheduled: true, practice: false },
+    { reviewCount: 1, scheduled: true, practice: true },
+    { reviewCount: 2, scheduled: false, practice: true },
+  ])(
+    'links each exercise type to its training mode (%j)',
+    async ({ reviewCount, scheduled, practice }) => {
+      const both = { ...analysis, scope: 'BOTH' };
+      start(`/games/${gameId}`, (url) => {
+        if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
+        if (url.pathname.endsWith('/analyses')) return [both];
+        if (url.pathname === `/api/analyses/${analysisId}`) return { ...both, mistakes: [] };
+        return [{ ...generation, reviewCount }];
+      });
+      await screen.findByText('Generation completed.');
+      const scheduleLink = screen.queryByRole('link', { name: /Go to training/ });
+      const reviewLink = screen.queryByRole('link', { name: /Review exercises in free practice/ });
+      expect(scheduleLink?.getAttribute('href') ?? null).toBe(scheduled ? '/training' : null);
+      expect(reviewLink?.getAttribute('href') ?? null).toBe(
+        practice ? '/training?mode=practice&exercise=review' : null,
+      );
+    },
+  );
 
   it('follows opaque game cursors, shows analysis status, and never fetches PGN on the list', async () => {
     const { user, fetcher } = start('/games', (url) => {
@@ -447,6 +525,8 @@ it('opens a review without grading and plays a saved continuation on the board',
   const board = screen.getByRole('group', { name: 'Chessboard, white at bottom' });
   expect(coordinates(board, 'h3').querySelector('[data-piece="wQ"]')).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Check move' })).not.toBeInTheDocument();
+  expect(screen.getByText(/Scores are omitted/)).toBeVisible();
+  expect(screen.queryByText(/70 cp|Mate in 1/)).not.toBeInTheDocument();
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 

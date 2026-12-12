@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test';
+import { isolateBrowser, rejectUnexpectedTraffic } from './network';
+import { testApiPrefix, testOrigin } from './test-server';
 import {
   analysis,
   analysisId,
@@ -23,8 +25,11 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
 }, testInfo) => {
   let analyzed = false;
   const checks: string[] = [];
-  await page.route('http://127.0.0.1:5173/api/**', async (route) => {
-    const { pathname } = new URL(route.request().url());
+  const rejected: string[] = [];
+  await isolateBrowser(page.context(), rejected);
+  await page.route(`${testOrigin}${testApiPrefix}/**`, async (route) => {
+    const url = new URL(route.request().url());
+    const pathname = '/api' + url.pathname.slice(testApiPrefix.length);
     const body = route.request().postDataJSON();
     if (pathname === '/api/games/import') {
       expect(body).toEqual({ username: 'hikaru', limit: 20 });
@@ -124,10 +129,7 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
         },
       });
     }
-    return route.fulfill({
-      status: 404,
-      json: { code: 'not_found', message: 'Unexpected request' },
-    });
+    return rejectUnexpectedTraffic(route, rejected);
   });
 
   await page.goto('/');
@@ -197,4 +199,36 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
   expect(checks).toEqual(['h5h3', 'h5f7']);
   await page.getByRole('button', { name: /Next puzzle/ }).click();
   await expect(page.getByRole('group', { name: 'Chessboard, black at bottom' })).toBeVisible();
+  expect(rejected, 'Unexpected browser network requests').toEqual([]);
+});
+
+test('blocks unmocked API traffic and has no HTTP upstream', async ({ page, request }) => {
+  const rejected: string[] = [];
+  await isolateBrowser(page.context(), rejected);
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Dashboard' })).toBeVisible();
+  const path = testApiPrefix + '/unmatched';
+  const blocked = await page.evaluate(async (url) => {
+    try {
+      await fetch(url);
+      return false;
+    } catch (error) {
+      return error instanceof TypeError;
+    }
+  }, path);
+  expect(blocked).toBe(true);
+  const externalBlocked = await page.evaluate(async () => {
+    try {
+      await fetch('https://unmatched.example.test/blocked');
+      return false;
+    } catch (error) {
+      return error instanceof TypeError;
+    }
+  });
+  expect(externalBlocked).toBe(true);
+  expect(rejected).toEqual([
+    `GET ${testOrigin}${path}`,
+    'GET https://unmatched.example.test/blocked',
+  ]);
+  expect((await request.get(path)).status()).toBe(502);
 });

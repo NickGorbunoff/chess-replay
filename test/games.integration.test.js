@@ -405,9 +405,16 @@ function mockArchives(username, months) {
 }
 
 async function request(path, { status = 200, ...init } = {}) {
-  const response = await httpFetch(new URL(path, apiUrl), init);
+  const url = new URL(path, apiUrl);
+  const response = await httpFetch(url, init);
   const body = await response.json();
   assert.equal(response.status, status, JSON.stringify(body));
+  if (typeof body?.statusUrl === 'string') {
+    assert.equal(response.headers.get('location'), body.statusUrl);
+    const statusUrl = new URL(body.statusUrl, url);
+    assert.equal(statusUrl.origin, url.origin);
+    body.statusUrl = statusUrl.pathname;
+  }
   return body;
 }
 
@@ -447,6 +454,22 @@ test('imports one game, normalizes the username, and returns all stored details 
     blackUsername: 'other_player',
     endedAt: new Date(entry.end_time * 1000).toISOString(),
   });
+});
+
+test('rejects an oversized archive PGN before persistence and accepts the next valid import', async () => {
+  const username = 'oversized_import';
+  const entry = archiveGame(username, 906001, 10);
+  mockArchives(username, { '2026/11': [{ ...entry, pgn: pgn + 'é'.repeat(131_073) }] });
+  assert.equal((await importGames({ username, limit: 1 }, 502)).code, 'invalid_upstream_response');
+  assert.equal(
+    await client.game.count({ where: { provider: 'chess.com', externalGameId: entry.uuid } }),
+    0,
+  );
+  mockArchives(username, { '2026/11': [entry] });
+  const {
+    gameIds: [id],
+  } = await importGames({ username, limit: 1 });
+  assert.equal((await request(`/games/${id}`)).pgn, pgn);
 });
 
 test('applies custom and default limits in newest-first order and counts new and existing games', async () => {
@@ -795,6 +818,22 @@ test('different settings and sides produce separate analyses and keep engine met
   assert.equal(call.mock.callCount(), 3);
 });
 
+test('oversized legacy PGN fails through the analysis worker without retrying', async (t) => {
+  t.mock.method(workerAnalyzer, 'prepare', async () => ({
+    executable: '/stockfish',
+    identity: 'test-engine',
+  }));
+  const stored = await repository.insertIfAbsent({
+    ...game('large-legacy-game'),
+    pgn: 'é'.repeat(131_073),
+  });
+  const result = await analyze(stored.id, {});
+  assert.equal(result.status, 'FAILED');
+  assert.equal(result.failureCode, 'analyzer_input_limit');
+  assert.equal(result.attempts, 1);
+  assert.equal(result.retryable, false);
+});
+
 test('reads analysis status and results from one snapshot during worker completion', async () => {
   const writer = new pg.Client({
     connectionString: databaseUrl.toString(),
@@ -1086,7 +1125,7 @@ test('committed jobs still finish after the HTTP client cancels its request', as
   const statusUrl = response.headers.get('location');
   controller.abort();
   assert.ok(statusUrl);
-  assert.equal((await terminal(statusUrl)).status, 'COMPLETED');
+  assert.equal((await terminal(new URL(statusUrl, response.url))).status, 'COMPLETED');
   assert.equal(call.mock.callCount(), 1);
 });
 
@@ -1262,6 +1301,73 @@ test('reports conflicting UUID and URL matches without changing games or linked 
   );
 });
 
+for (const limit of [1, 20]) {
+  test(`retains aliases after the selection limit and deduplicates concurrent imports (limit ${limit})`, async () => {
+    const username = `aliases_${limit}`;
+    const canonical = archiveGame(username, 901000 + limit * 10, 30);
+    const alias = {
+      ...canonical,
+      url: `${canonical.url}9`,
+      end_time: canonical.end_time - 4,
+      pgn: canonical.pgn + '\n',
+    };
+    const other = archiveGame(username, 901001 + limit * 10, 28);
+    const entries = [canonical, other, alias];
+    mockArchives(username, { '2026/11': limit === 1 ? entries : entries.toReversed() });
+    const first = await Promise.all([
+      importGames({ username, limit }),
+      importGames({ username, limit }),
+    ]);
+    const selected = Math.min(limit, 2);
+    assert.deepEqual(
+      first.map((entry) => entry.selectedCount),
+      [selected, selected],
+    );
+    assert.equal(
+      first.reduce((sum, entry) => sum + entry.importedCount, 0),
+      selected,
+    );
+    assert.deepEqual(first[0].gameIds, first[1].gameIds);
+    const [gameId] = first[0].gameIds;
+    const urls = await client.chessComGameUrl.findMany({
+      where: { gameId },
+      orderBy: { url: 'asc' },
+    });
+    assert.deepEqual(
+      urls.map(({ url }) => url),
+      [canonical.url, alias.url],
+    );
+    mockArchives(username, { '2026/11': [{ ...alias, uuid: undefined }] });
+    const repeat = await importGames({ username, limit });
+    assert.deepEqual(repeat.gameIds, [gameId]);
+    assert.equal(repeat.importedCount, 0);
+    const stored = await request(`/games/${gameId}`);
+    assert.equal(stored.pgn, canonical.pgn);
+    assert.equal(stored.sourceUrl, canonical.url);
+  });
+}
+
+test('rejects a conflicting secondary alias across the complete import path', async () => {
+  const username = 'conflicting_secondary_alias';
+  const canonical = archiveGame(username, 902001, 30);
+  const other = archiveGame(username, 902002, 20);
+  mockArchives(username, { '2026/11': [other] });
+  const previous = await importGames({ username, limit: 1 });
+  mockArchives(username, { '2026/11': [canonical, { ...canonical, url: other.url }] });
+  const conflict = await importGames({ username, limit: 1 }, 409);
+  assert.equal(conflict.code, 'game_identity_conflict');
+  assert.deepEqual(
+    await client.chessComGameUrl.findUnique({
+      where: { url: other.url },
+      select: { gameId: true },
+    }),
+    {
+      gameId: previous.gameIds[0],
+    },
+  );
+  assert.equal(await client.chessComGameUrl.count({ where: { url: canonical.url } }), 0);
+});
+
 test('imports one row per archive identity and leaves unfinished games out of PostgreSQL', async () => {
   const username = 'archive_eligibility';
   const first = archiveGame(username, 870008, 40, { pgn: pgn + '\n{Completed. *}\n; note\n' });
@@ -1427,6 +1533,90 @@ async function puzzleAnalysis(t, key, mistakes = [assessment(candidate())]) {
   return { stored, analysis };
 }
 
+test('generation detail, history, and repeat registration share a consistent snapshot', async (t) => {
+  const { analysis } = await puzzleAnalysis(t, 'generation-snapshot');
+  const writer = new pg.Client({
+    connectionString: databaseUrl.toString(),
+    connectionTimeoutMillis: 2_000,
+  });
+  const path = `/analyses/${analysis.id}/puzzles/generate`;
+  const history = `/analyses/${analysis.id}/puzzle-generations`;
+  const puzzleId = randomUUID();
+  await stopWorker();
+  let pending;
+  try {
+    const initial = await puzzlePost(path, { limit: 1 }, 202);
+    await writer.connect();
+    const {
+      rows: [{ pid }],
+    } = await writer.query('SELECT pg_backend_pid() AS pid');
+    await writer.query('BEGIN');
+    await writer.query('LOCK TABLE "GenerationItem" IN ACCESS EXCLUSIVE MODE');
+    pending = Promise.allSettled([
+      request(initial.statusUrl),
+      request(history).then(([row]) => row),
+      puzzlePost(path, { limit: 1 }, 202),
+    ]);
+    await until(
+      async () => {
+        const { rowCount } = await admin.query(
+          `SELECT pid FROM pg_stat_activity
+         WHERE datname = $1 AND state = 'active' AND query LIKE '%"GenerationItem"%'
+           AND $2::integer = ANY(pg_blocking_pids(pid))`,
+          [databaseName, pid],
+        );
+        return rowCount === 3;
+      },
+      'Expected all three operation reads to wait for the generation items',
+      1_200,
+    );
+    await writer.query(
+      `UPDATE "BackgroundOperation"
+       SET status = 'COMPLETED', "totalCount" = 1, "nextAfterPly" = 6,
+           "lastPly" = 6, "completedAt" = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [initial.id],
+    );
+    await writer.query(
+      `INSERT INTO "GenerationItem" ("operationId", ply, outcome, "puzzleId") VALUES ($1, 6, 'CREATED', $2)`,
+      [initial.id, puzzleId],
+    );
+    await writer.query('COMMIT');
+    const fields = ({
+      id,
+      status,
+      totalCount,
+      processedCount,
+      createdCount,
+      nextAfterPly,
+      puzzleIds,
+    }) => ({ id, status, totalCount, processedCount, createdCount, nextAfterPly, puzzleIds });
+    for (const result of await pending) {
+      if (result.status === 'rejected') throw result.reason;
+      assert.deepEqual(fields(result.value), fields(initial));
+    }
+    const complete = {
+      id: initial.id,
+      status: 'COMPLETED',
+      totalCount: 1,
+      processedCount: 1,
+      createdCount: 1,
+      nextAfterPly: 6,
+      puzzleIds: [puzzleId],
+    };
+    assert.deepEqual(fields(await request(initial.statusUrl)), complete);
+    assert.deepEqual(fields((await request(history))[0]), complete);
+    assert.deepEqual(fields(await puzzlePost(path, { limit: 1 }, 202)), complete);
+  } finally {
+    try {
+      await writer.end();
+    } finally {
+      await pending;
+      await startWorker();
+    }
+  }
+});
+
 test('creates exactly one exercise per candidate using saved results, including review', async (t) => {
   const { analysis } = await puzzleAnalysis(t, 'exercise-outcomes', [
     assessment(candidate()),
@@ -1458,6 +1648,7 @@ test('creates exactly one exercise per candidate using saved results, including 
   const review = await request(`/puzzles/${id}/review`);
   assert.equal(review.playedMove, whitePuzzleCandidate.playedMove);
   assert.equal(review.lines[0].move, whitePuzzleCandidate.bestMove);
+  assert.equal(review.evaluationQuality, 'unverified');
   assert.equal(
     (await puzzlePost(`/puzzles/${id}/check`, { move: 'h5f7' }, 409)).code,
     'review_only',
@@ -1577,6 +1768,17 @@ test('lists and filters exercise modes by game and the player to move without le
     puzzles: [],
     nextCursor: null,
   });
+  const review = await request(base + '&mode=review&limit=1');
+  assert.deepEqual(
+    review.puzzles.map(({ mode }) => mode),
+    ['review'],
+  );
+  assert.equal(review.nextCursor, null);
+  assert.deepEqual(await request(base + '&mode=review&username=river_bishop'), {
+    puzzles: [],
+    nextCursor: null,
+  });
+  assert.equal((await request(base + '&mode=invalid', { status: 400 })).code, 'invalid_input');
   assert.equal((await request('/puzzles?cursor=invalid', { status: 400 })).code, 'invalid_input');
   assert.equal(
     (await request(`/puzzles/${randomUUID()}`, { status: 404 })).code,
@@ -2335,6 +2537,8 @@ test('explains saved moves with real python-chess and never downgrades an indepe
   assert.equal(after.explanation.played.san, 'Qh3');
   assert.equal((await trainingGet('progress', profile.id)).hintedCycles, 0);
   assert.equal((await trainingGet('history', profile.id)).attempts[0].hintLevel, 0);
+  setTime(new Date(Date.parse(solved.nextReviewAt) - 1).toISOString());
+  assert.equal((await trainingHint(profile.id, white, 3, { attemptId: solved.id })).hintLevel, 0);
   const other = await learner('river_bishop');
   assert.equal(
     (await trainingHint(other.id, black, 3, { attemptId: solved.id }, 404)).code,
@@ -2347,10 +2551,104 @@ test('explains saved moves with real python-chess and never downgrades an indepe
   assert.match(blackHint.explanation.evaluation, /Black’s perspective.*forced mate in 1/);
   setTime(solved.nextReviewAt);
   const revealing = await trainingHint(profile.id, white, 3, { cycleId: solved.cycleId });
+  assert.equal(
+    (await trainingHint(profile.id, white, 3, { attemptId: solved.id }, 409)).code,
+    'stale_cycle',
+  );
   assert.equal(revealing.hintLevel, 3);
   const assisted = await trainingSubmit(profile.id, white, { cycleId: solved.cycleId });
   assert.equal(assisted.hintLevel, 3);
   assert.equal(assisted.stage, 0);
+  assert.equal(
+    (await trainingHint(profile.id, white, 3, { attemptId: solved.id }, 409)).code,
+    'stale_cycle',
+  );
+});
+
+test('rejects a post-solution explanation when only the due boundary changes during preparation', async (t) => {
+  const setTime = trainingTime(t);
+  const { white } = await trainingPuzzleFixture(t, 'hint-clock-boundary');
+  t.mock.method(analyzer, 'puzzle', PythonAnalyzer.prototype.puzzle.bind(analyzer));
+  const profile = await learner();
+  const solved = await trainingSubmit(profile.id, white);
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const provider = app.get(explanationProvider);
+  const explain = provider.explain.bind(provider);
+  t.mock.method(provider, 'explain', async (context, signal) => {
+    entered.resolve();
+    await resume.promise;
+    return explain(context, signal);
+  });
+  const pending = Promise.allSettled([
+    trainingHint(profile.id, white, 3, { attemptId: solved.id }, 409),
+  ]);
+  try {
+    await Promise.race([
+      entered.promise,
+      pending.then(() => assert.fail('Explanation did not start')),
+    ]);
+    setTime(new Date(Date.parse(solved.nextReviewAt) + 1));
+  } finally {
+    resume.resolve();
+    await pending;
+  }
+  const [outcome] = await pending;
+  if (outcome.status === 'rejected') throw outcome.reason;
+  assert.equal(outcome.value.code, 'stale_cycle');
+  const progress = await trainingGet('progress', profile.id);
+  assert.equal(progress.hintedCycles, 0);
+  assert.equal(progress.correctUnassisted, 1);
+});
+
+test('rechecks post-solution explanation eligibility under the learner lock after preparation', async (t) => {
+  const setTime = trainingTime(t);
+  const { white } = await trainingPuzzleFixture(t, 'hint-review-boundary');
+  t.mock.method(analyzer, 'puzzle', PythonAnalyzer.prototype.puzzle.bind(analyzer));
+  const profile = await learner();
+  const first = await trainingSubmit(profile.id, white);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const provider = app.get(explanationProvider);
+  const explain = provider.explain.bind(provider);
+  const mock = t.mock.method(provider, 'explain', async (context, signal) => {
+    entered.resolve();
+    await release.promise;
+    return explain(context, signal);
+  });
+  const pending = Promise.allSettled([
+    trainingHint(profile.id, white, 3, { attemptId: first.id }, 409),
+  ]);
+  let latest;
+  try {
+    await Promise.race([
+      entered.promise,
+      pending.then(() => assert.fail('Explanation did not start')),
+    ]);
+    setTime(first.nextReviewAt);
+    latest = await trainingSubmit(profile.id, white, { cycleId: first.cycleId });
+    assert.equal(latest.hintLevel, 0);
+    assert.equal(latest.stage, 2);
+  } finally {
+    release.resolve();
+    await pending;
+    mock.mock.restore();
+  }
+  const [outcome] = await pending;
+  if (outcome.status === 'rejected') throw outcome.reason;
+  assert.equal(outcome.value.code, 'stale_cycle');
+  for (let stage = 3; stage <= 4; stage++) {
+    setTime(latest.nextReviewAt);
+    latest = await trainingSubmit(profile.id, white, { cycleId: latest.cycleId });
+    assert.equal(latest.stage, stage);
+  }
+  assert.equal(latest.status, 'mastered');
+  assert.equal((await trainingHint(profile.id, white, 3, { attemptId: latest.id })).hintLevel, 0);
+  assert.equal(
+    (await trainingHint(profile.id, white, 3, { attemptId: first.id }, 409)).code,
+    'stale_cycle',
+  );
+  assert.equal((await trainingGet('progress', profile.id)).correctUnassisted, 4);
 });
 
 test('failed or concurrently superseded explanations do not record assistance', async (t) => {

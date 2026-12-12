@@ -224,10 +224,26 @@ export class TrainingRepository {
     );
   }
 
-  solvedAttempt(learnerId: string, puzzleId: string, attemptId: string) {
-    return this.database.client.puzzleAttempt.findUnique({
-      where: { id: attemptId, learnerId, puzzleId, outcome: 'CORRECT' },
-      select: { hintLevel: true },
+  authorizeExplanation(learnerId: string, puzzleId: string, attemptId: string) {
+    return this.database.client.$transaction(async (tx) => {
+      const learner = await lockLearner(tx, learnerId);
+      await ensureEligible(tx, learner.username, puzzleId);
+      const attempt = await tx.puzzleAttempt.findUnique({
+        where: { id: attemptId, learnerId, puzzleId, outcome: 'CORRECT' },
+        select: { cycleAfter: true, hintLevel: true },
+      });
+      if (!attempt) throw new TrainingError('attempt_not_found');
+      const current = await tx.puzzleReview.findUnique({
+        where: { learnerId_puzzleId: { learnerId, puzzleId } },
+      });
+      if (
+        !current ||
+        current.cycleId !== attempt.cycleAfter ||
+        reviewStatus(current, this.clock.now()) === 'due'
+      ) {
+        throw new TrainingError('stale_cycle');
+      }
+      return attempt.hintLevel;
     });
   }
 

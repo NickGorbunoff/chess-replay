@@ -64,7 +64,8 @@ export function ReviewExercise({
           <span className="pill">Move {puzzle.moveNumber}</span>
         </div>
         <p className="muted">
-          Compare the played move with the available lines. This exercise runs without scoring.
+          Explore the played move and saved alternatives. Scores are omitted because the engine
+          searches may be bounded or use different depths. This exercise runs without scoring.
         </p>
         {result.status === 'loading' && <Loading>Loading review…</Loading>}
         {result.status === 'error' && (
@@ -90,13 +91,6 @@ export function ReviewExercise({
                   <strong>
                     {line.move === result.data.playedMove ? 'Played' : 'Alternative'} · {line.move}
                   </strong>
-                  <span>
-                    {line.evaluation.kind === 'cp'
-                      ? `${line.evaluation.value} cp`
-                      : line.evaluation.winning
-                        ? `Mate in ${Math.abs(line.evaluation.value)}`
-                        : `Mated in ${Math.abs(line.evaluation.value)}`}
-                  </span>
                 </button>
               </li>
             ))}

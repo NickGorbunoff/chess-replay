@@ -46,6 +46,10 @@ image contains Nginx and the static build. Docker selects the native platform
 unless explicitly overridden. The build selects and verifies the official
 universal Stockfish binary for Linux ARM64 or AMD64.
 
+The host API listens on `127.0.0.1` by default. Set `API_BIND_ADDRESS` to an
+explicit IPv4 or IPv6 address to override it. The API container binds to
+`0.0.0.0` on the Compose network and has no published port.
+
 Host `DATABASE_URL` and `REDIS_URL` apply to host commands. Containers use
 `CONTAINER_DATABASE_URL` and `CONTAINER_REDIS_URL` with Docker DNS defaults
 (`postgres` and `redis`). The bundled PostgreSQL password is a local demo
@@ -202,6 +206,19 @@ The client uses the [Chess.com Published-Data API](https://www.chess.com/news/vi
 A positive archive `end_time` and a decisive or drawn PGN movetext result (`1-0`, `0-1`, or `1/2-1/2`) are required. If a PGN `Result` header exists, it must agree with the movetext marker. Trailing PGN comments are ignored for this check. Games with missing completion data, an unfinished `*` marker, or contradictory PGN results are skipped. A malformed timestamp value still fails upstream response validation. The importer leaves full PGN and move validation to the Python analyzer.
 
 The API uses a 5-second timeout per request, a 15-second deadline for the search, and at most six monthly archive requests after the index. The timeout covers response-body reads and the deadline includes waiting for other requests in the same process. The default User-Agent is `ChessReplay/0.1`. Set `CHESSCOM_USER_AGENT` to override it. The client does not retry or follow redirects.
+
+The client limits decoded archive indexes to 256 KiB and decoded monthly
+archives to 32 MiB. The larger monthly cap leaves room for busy accounts with
+many annotated games. An individual PGN is limited to 256 KiB of UTF-8, leaving
+room for comments and variations. Oversize replies fail as
+`invalid_upstream_response`. Accepted PGNs are preserved in full. Before
+starting Python, the application enforces the same PGN limit on stored data and
+caps serialized analyzer input at 2 MiB to allow for JSON escaping.
+Oversized stored input fails with `analyzer_input_limit`.
+
+When a fetched archive associates several canonical URLs with a selected UUID,
+the importer registers the aliases in the same transaction. The selection limit
+still counts distinct games, and no extra archive is fetched to discover aliases.
 
 ## Games REST API
 
@@ -528,8 +545,13 @@ analyzer returns one final JSON result.
   400, missing resources return 404, and failed database registration returns 503.
 
 ```json
-{"id":"32f8ff65-5173-46f2-aa86-a3fb55f62e5d","status":"QUEUED","durationMs":null,"mistakeCount":0,"reused":false,"statusUrl":"/analyses/32f8ff65-5173-46f2-aa86-a3fb55f62e5d"}
+{"id":"32f8ff65-5173-46f2-aa86-a3fb55f62e5d","status":"QUEUED","durationMs":null,"mistakeCount":0,"reused":false,"statusUrl":"../../analyses/32f8ff65-5173-46f2-aa86-a3fb55f62e5d"}
 ```
+
+Resolve the identical `Location` and `statusUrl` references against the full
+URL of the initiating POST, including its path. This applies to analysis and
+generation registration and retry responses. It keeps any Nginx or Vite API
+mount prefix and uses the same scheme and host as the original request.
 
 New analysis identity includes the game, side, normalized settings, contract,
 and configured analyzer revision. The worker stores the actual binary SHA-256
@@ -550,8 +572,8 @@ base=http://127.0.0.1:3000
 imported=$(curl -fsS --json '{"username":"Hikaru","limit":1}' "$base/games/import")
 game_id=$(node -pe 'JSON.parse(process.argv[1]).gameIds[0]' "$imported")
 analysis=$(curl -fsS --json '{"scope":"white","settings":{"depth":10,"max_positions":16}}' "$base/games/$game_id/analyze")
-analysis_url=$(node -pe 'JSON.parse(process.argv[1]).statusUrl' "$analysis")
-curl -fsS "$base$analysis_url"
+analysis_url=$(node -pe 'new URL(JSON.parse(process.argv[1]).statusUrl, process.argv[2]).href' "$analysis" "$base/games/$game_id/analyze")
+curl -fsS "$analysis_url"
 curl -fsS "$base/games/$game_id/analyses"
 ```
 
@@ -637,7 +659,8 @@ Committed exercises and counts remain available in the meantime.
 - `GET /analyses/:id/puzzle-generations` returns the last 20 operations, newest
   first. `POST /puzzle-generations/:id/retry` returns 202 for a retryable failure.
   Retry resumes that operation and preserves its progress and puzzle IDs.
-- `GET /puzzles` lists both exercise modes. Filter by `gameId` and/or `username` of the player to
+- `GET /puzzles` lists both exercise modes by default. Free practice can request
+  only review exercises with `mode=review`. Filter by `gameId` and/or `username` of the player to
   move. Optional `limit` (1–100, default 20) and exclusive UUID `cursor` provide keyset pagination.
   Pass the returned `nextCursor` with the same filters to read the next page.
 - `GET /puzzles/:id` returns the public metadata and `mode` (`solve` or `review`). No answer data is
@@ -647,7 +670,9 @@ Committed exercises and counts remain available in the meantime.
 - `POST /puzzles/:id/check` verifies legality through python-chess, then classifies the move from
   saved results. `outcome` is `correct`, `incorrect` (a checked, weaker move), or `unrated` (a legal
   move outside the comparison). The response also retains the boolean `correct` field. Review
-  exercises return 409 `review_only`. Invalid UCI gives 400, an illegal move gives 422, and an
+  exercises return 409 `review_only`. Review scores have `evaluationQuality: "unverified"`
+  and the UI presents the lines without numbers. Saved scores may be bounded or
+  come from searches at different depths. Invalid UCI gives 400, an illegal move gives 422, and an
   unknown exercise gives 404. The check runs without Stockfish and reveals no other moves.
 
 ### Manual verification
@@ -663,9 +688,9 @@ analysis_id=$(printf '%s' "$analysis" | node -pe 'JSON.parse(require("node:fs").
 # Repeat this GET until the analysis is COMPLETED.
 curl -fsS "$base/analyses/$analysis_id"
 generation=$(curl -fsS --json '{"all":true}' "$base/analyses/$analysis_id/puzzles/generate")
-generation_url=$(node -pe 'JSON.parse(process.argv[1]).statusUrl' "$generation")
+generation_url=$(node -pe 'new URL(JSON.parse(process.argv[1]).statusUrl, process.argv[2]).href' "$generation" "$base/analyses/$analysis_id/puzzles/generate")
 # Repeat this GET until generation is COMPLETED.
-curl -fsS "$base$generation_url"
+curl -fsS "$generation_url"
 curl -fsS "$base/puzzles?gameId=$game_id"
 ```
 
@@ -741,6 +766,11 @@ npm run build
 npx playwright install chromium
 npm run test:e2e
 ```
+
+Playwright owns port `4179` on loopback and uses the test-only
+`/playwright-api` prefix. Its Vite server has no API upstream. Browser routing
+rejects unmocked API and external requests, so a running development server is
+never reused for these tests.
 
 Vitest and React Testing Library exercise the UI against mocked HTTP responses.
 Playwright checks the same flow in desktop Chromium, an emulated 820 × 1180 touch
@@ -1016,6 +1046,10 @@ is regenerated on request without a cache or an additional queue.
   observations, a replayable continuation, and limitations.
 
 To explain a successful attempt, send `{learnerId,attemptId,level:3}` instead.
+This applies to the latest successful attempt while its next review is still
+scheduled, or while the puzzle is mastered. At the due boundary or after a
+newer solve, an old attempt returns HTTP 409 `stale_cycle`. Refresh the queue
+and request current-cycle assistance explicitly.
 Malformed payloads return 400, missing or ineligible resources return 404,
 stale or ineligible cycles return 409, and subprocess capacity, failure, and
 timeout use the existing sanitized 429, 502/503, and 504 responses.

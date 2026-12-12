@@ -40,7 +40,10 @@ export class ImportGames {
 
     for (const game of games) {
       try {
-        const { game: stored, created } = await this.games.insertIfAbsentWithStatus(game);
+        const { game: stored, created } = await this.games.insertIfAbsentWithStatus(
+          game,
+          game.aliases,
+        );
         summary.gameIds.push(stored.id);
         if (created) summary.importedCount++;
         else summary.existingCount++;

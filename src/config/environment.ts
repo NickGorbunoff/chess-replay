@@ -1,4 +1,8 @@
+import { isIP } from 'node:net';
+
 export function readEnvironment(env: NodeJS.ProcessEnv = process.env) {
+  const host = env.API_BIND_ADDRESS ?? '127.0.0.1';
+  if (!isIP(host)) throw new Error('API_BIND_ADDRESS must be an IPv4 or IPv6 address');
   const portValue = env.PORT ?? '3000';
   const port = Number(portValue);
   if (!/^\d+$/.test(portValue) || port < 1 || port > 65535) {
@@ -16,5 +20,5 @@ export function readEnvironment(env: NodeJS.ProcessEnv = process.env) {
     throw new Error('DATABASE_URL must be a PostgreSQL URL with a host and database name');
   }
 
-  return { port, databaseUrl };
+  return { host, port, databaseUrl };
 }

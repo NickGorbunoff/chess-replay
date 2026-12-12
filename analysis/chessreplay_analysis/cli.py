@@ -58,17 +58,19 @@ def _request(text: str) -> tuple[int, str, str | None, str | None, dict[str, obj
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     cancellation = Cancellation()
-    if args.control_fd is not None:
-        cancellation.watch(args.control_fd)
     try:
+        if args.control_fd is not None:
+            cancellation.watch(args.control_fd)
+        cancellation.check()
         text = (
             sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
         )
         cancellation.check()
         if args.puzzle_json:
             result = puzzle_request(text, args.stockfish, cancellation)
+            output = json.dumps(asdict(result), allow_nan=False)
             cancellation.check()
-            print(json.dumps(asdict(result), allow_nan=False))
+            print(output)
             return 0
         version, pgn, side, player, values = (
             _request(text) if args.json_input else (1, text, None, None, {})
@@ -95,14 +97,23 @@ def main(argv: list[str] | None = None) -> int:
         analysis = analyze(
             game, args.stockfish, settings, color, cancellation, include_training=version == 2
         )
+        payload = asdict(analysis)
+        if version == 1:
+            for mistake in payload["mistakes"]:
+                mistake.pop("training")
+        output = json.dumps(payload, allow_nan=False)
         cancellation.check()
     except (InputError, OSError, UnicodeError) as error:
         print(f"Input error: {error}", file=sys.stderr)
         return 2
     except EngineTimeout as error:
+        if cancellation.requested:
+            return 5
         print(f"Engine timeout: {error}", file=sys.stderr)
         return 4
     except EngineFailure as error:
+        if cancellation.requested:
+            return 5
         print(f"Engine error: {error}", file=sys.stderr)
         return 3
     except AnalysisCancelled:
@@ -111,11 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Analysis interrupted", file=sys.stderr)
         return 130
 
-    payload = asdict(analysis)
-    if version == 1:
-        for mistake in payload["mistakes"]:
-            mistake.pop("training")
-    print(json.dumps(payload, allow_nan=False))
+    print(output)
     return 0
 
 

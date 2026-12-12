@@ -56,8 +56,8 @@ export class PuzzlesService {
     private readonly slots: AnalysisSlots,
   ) {}
 
-  list(limit: number, cursor?: string, gameId?: string, username?: string) {
-    return database(this.puzzles.list(limit, cursor, gameId, username));
+  list(limit: number, cursor?: string, gameId?: string, username?: string, reviewOnly = false) {
+    return database(this.puzzles.list(limit, cursor, gameId, username, reviewOnly));
   }
 
   async details(id: string) {
@@ -75,6 +75,7 @@ export class PuzzlesService {
       const saved = training === null ? [] : readTraining(training, playedMove).lines;
       return {
         playedMove,
+        evaluationQuality: 'unverified' as const,
         lines: saved.length
           ? saved
           : [

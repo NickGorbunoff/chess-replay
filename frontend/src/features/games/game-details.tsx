@@ -332,8 +332,29 @@ function CompletedAnalysis({
   const history = useLoad(summary.id, (signal) => api.generations(summary.id, signal));
   const [operation, setOperation] = useState<Generation>();
   const [error, setError] = useState('');
-  const progress =
-    operation ?? (history.result.status === 'ready' ? history.result.data[0] : undefined);
+  const saved = history.result.status === 'ready' ? history.result.data : [];
+  const isFull = (item: Generation) => item.limit === 0 && item.afterPly === 0;
+  const full = saved.find(isFull);
+  const progress = operation && (isFull(operation) || !full) ? operation : (full ?? saved[0]);
+  const canGenerate =
+    summary.mistakeCount > 0 &&
+    history.result.status === 'ready' &&
+    !(progress && isFull(progress)) &&
+    !pending(progress?.status);
+  const readyCount = progress
+    ? progress.createdCount + progress.existingCount - progress.reviewCount
+    : 0;
+  const trainingModes = [
+    ...(readyCount > 0 ? [{ to: '/training', label: 'Go to training' }] : []),
+    ...(progress && progress.reviewCount > 0
+      ? [
+          {
+            to: '/training?mode=practice&exercise=review',
+            label: 'Review exercises in free practice',
+          },
+        ]
+      : []),
+  ];
   const pollError = useOperationPolling(
     progress?.id,
     progress?.status,
@@ -400,7 +421,7 @@ function CompletedAnalysis({
           </ul>
         </>
       )}
-      {summary.mistakeCount > 0 && !progress && history.result.status !== 'loading' && (
+      {canGenerate && (
         <button className="button primary" disabled={action.busy || disabled} onClick={generate}>
           {action.busy ? 'Submitting…' : 'Generate exercises'}
         </button>
@@ -450,24 +471,25 @@ function CompletedAnalysis({
               </button>
             </p>
           )}
-          {progress.createdCount + progress.existingCount > 0 && (
-            <p>
+          {trainingModes.map(({ to, label }) => (
+            <p key={to}>
               {trainingPlayer && trainingPlayer !== username ? (
                 <button
                   type="button"
                   className="text-button"
                   onClick={() => {
                     select(trainingPlayer);
-                    navigate('/training');
+                    navigate(to);
                   }}
                 >
-                  Train as @{trainingPlayer} →
+                  Train as @{trainingPlayer}
+                  {to.includes('?') ? ' in free practice' : ''} →
                 </button>
               ) : (
-                <Link to="/training">Go to training →</Link>
+                <Link to={to}>{label} →</Link>
               )}
             </p>
-          )}
+          ))}
         </Notice>
       )}
     </div>

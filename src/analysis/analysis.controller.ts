@@ -1,6 +1,7 @@
 import type { ServerResponse } from 'node:http';
 import { BadRequestException, Body, Controller, Get, HttpCode, HttpException, Param, Post, Res } from '@nestjs/common';
 import { OperationsRepository } from '../background/operations.repository.js';
+import { operationLocation } from '../background/operation-location.js';
 import { readAnalysisRequest } from './analysis-contract.js';
 import { AnalysisError, AnalyzeGame, analysisDatabase } from './analyze-game.js';
 
@@ -45,9 +46,8 @@ export class AnalysisController {
   async analyze(@Param('id') id: string, @Body() body: unknown, @Res() response: ServerResponse) {
     const { scope, settings } = readBody(body);
     const { id: analysisId, status, reused, durationMs, mistakeCount } = await respond(this.analyzeGame.register(readId(id), scope, settings));
-    const statusUrl = `/analyses/${analysisId}`;
+    const statusUrl = operationLocation(response, 3, 'analyses', analysisId);
     response.statusCode = status === 'COMPLETED' || status === 'FAILED' ? 200 : 202;
-    response.setHeader('Location', statusUrl);
     response.setHeader('Content-Type', 'application/json');
     response.end(JSON.stringify({ id: analysisId, status, reused, durationMs, mistakeCount, statusUrl }));
   }
@@ -60,8 +60,7 @@ export class AnalysisController {
       const result = await analysisDatabase(this.operations.retry(analysisId, 'ANALYSIS'));
       if (result === 'missing') throw new AnalysisError('analysis_not_found');
       if (result === 'conflict') throw new AnalysisError('retry_not_available');
-      const statusUrl = `/analyses/${analysisId}`;
-      response.setHeader('Location', statusUrl);
+      const statusUrl = operationLocation(response, 3, 'analyses', analysisId);
       return { id: analysisId, status: 'QUEUED', statusUrl };
     })());
   }

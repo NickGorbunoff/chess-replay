@@ -15,6 +15,7 @@ import { newUuid, useLearner } from './learner';
 export function Training({ username }: { username: string }) {
   const [params] = useSearchParams();
   const practice = params.get('mode') === 'practice';
+  const reviewOnly = params.get('exercise') === 'review';
   return (
     <>
       <header className="page-heading">
@@ -42,16 +43,18 @@ export function Training({ username }: { username: string }) {
         )}
         {username && (
           <p className="muted">
-            {practice
-              ? 'Practice any exercise without changing your progress or review dates.'
-              : 'Solve new and due puzzles. Your attempts and review dates are saved.'}
+            {practice && reviewOnly
+              ? 'Explore saved review exercises without changing your progress or review dates.'
+              : practice
+                ? 'Practice any exercise without changing your progress or review dates.'
+                : 'Solve new and due puzzles. Your attempts and review dates are saved.'}
           </p>
         )}
       </header>
       {!username ? (
         <SelectPlayer />
       ) : practice ? (
-        <PracticeSession username={username} />
+        <PracticeSession key={String(reviewOnly)} username={username} reviewOnly={reviewOnly} />
       ) : (
         <LearnerSession username={username} />
       )}
@@ -177,7 +180,7 @@ function ScheduledSession({ learnerId, username }: { learnerId: string; username
   );
 }
 
-function PracticeSession({ username }: { username: string }) {
+function PracticeSession({ username, reviewOnly }: { username: string; reviewOnly: boolean }) {
   const [cursor, setCursor] = useState<string>();
   const [index, setIndex] = useState(0);
   const [number, setNumber] = useState(1);
@@ -185,7 +188,7 @@ function PracticeSession({ username }: { username: string }) {
   const [solved, setSolved] = useState(0);
   const [attempted, setAttempted] = useState(0);
   const page = useLoad(`${username}:${cursor ?? ''}`, (signal) =>
-    api.puzzles(username, 12, signal, cursor),
+    api.puzzles(username, 12, signal, cursor, reviewOnly),
   );
 
   if (page.result.status === 'loading') return <Loading>Loading puzzles…</Loading>;
@@ -237,7 +240,7 @@ function PracticeSession({ username }: { username: string }) {
   const current = puzzles[index];
   if (!current)
     return (
-      <Empty title="No ready puzzles">
+      <Empty title={reviewOnly ? 'No review exercises' : 'No ready puzzles'}>
         <p>Analyze one of @{username}’s games and generate puzzles for their side.</p>
         <Link className="button primary" to="/games">
           Open games

@@ -86,11 +86,9 @@ export class TrainingService {
     if (!(await database(this.repository.puzzleEligible(learner.username, input.puzzleId)))) {
       throw new TrainingError('puzzle_not_found');
     }
-    const attempt = attemptId
-      ? await database(this.repository.solvedAttempt(learner.id, input.puzzleId, attemptId))
-      : null;
-    if (attemptId && !attempt) throw new TrainingError('attempt_not_found');
-    if (!attempt) {
+    if (attemptId) {
+      await database(this.repository.authorizeExplanation(learner.id, input.puzzleId, attemptId));
+    } else {
       const current = await database(this.repository.currentReview(learner.id, input.puzzleId));
       if ((current?.cycleId ?? null) !== input.cycleId) throw new TrainingError('stale_cycle');
       const status = reviewStatus(current, this.clock.now());
@@ -122,8 +120,9 @@ export class TrainingService {
     }
     if (signal.aborted) throw new PuzzleError('analysis_cancelled');
     // Build the response first. A failed explanation must never mark the cycle assisted.
-    const hintLevel =
-      attempt?.hintLevel ?? (await database(this.repository.recordHint(input, level, signal)));
+    const hintLevel = attemptId
+      ? await database(this.repository.authorizeExplanation(learner.id, input.puzzleId, attemptId))
+      : await database(this.repository.recordHint(input, level, signal));
     return { ...content, hintLevel };
   }
 

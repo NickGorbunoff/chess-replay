@@ -57,6 +57,7 @@ export type AnalyzerErrorCode =
   | 'invalid_pgn'
   | 'invalid_analyzer_output'
   | 'analyzer_output_limit'
+  | 'analyzer_input_limit'
   | 'analysis_cancelled';
 
 export class AnalyzerError extends Error {

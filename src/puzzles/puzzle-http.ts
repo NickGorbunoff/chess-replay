@@ -16,6 +16,7 @@ const errors: Record<PuzzleError['code'], [number, string]> = {
   analyzer_failed: [502, 'The local analyzer failed'],
   invalid_analyzer_output: [502, 'The local analyzer returned invalid output'],
   analyzer_output_limit: [502, 'The local analyzer exceeded an output limit'],
+  analyzer_input_limit: [422, 'The local analyzer input exceeded its size limit'],
   analysis_cancelled: [503, 'Puzzle validation was cancelled'],
 };
 

@@ -4,10 +4,10 @@ import { AppModule } from './app.module.js';
 import { readEnvironment } from './config/environment.js';
 
 async function bootstrap() {
-  const { port } = readEnvironment();
+  const { host, port } = readEnvironment();
   const app = await NestFactory.create(AppModule);
   app.enableShutdownHooks();
-  await app.listen(port);
+  await app.listen(port, host);
 }
 
 bootstrap().catch((error: unknown) => {

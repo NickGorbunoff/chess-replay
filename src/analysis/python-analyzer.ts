@@ -10,6 +10,7 @@ import {
   contractVersion, parseAnalyzerOutput,
 } from './analysis-contract.js';
 import { readAnalysisConfig } from './analysis-config.js';
+import { maxAnalyzerInputBytes, maxPgnBytes } from '../games/game-limits.js';
 
 const cancellationGraceMs = 1_000;
 const cancelledExitCode = 5;
@@ -82,6 +83,7 @@ export class PythonAnalyzer implements OnModuleDestroy {
     const signal = AbortSignal.any([cancellation, this.shutdown.signal]);
     if (signal.aborted) throw new AnalyzerError('analysis_cancelled');
 
+    if (Buffer.byteLength(pgn, 'utf8') > maxPgnBytes) throw new AnalyzerError('analyzer_input_limit');
     const input = JSON.stringify({ version: contractVersion, pgn, side: scope === 'both' ? undefined : scope, settings });
     const output = await this.execute('--json-input', target.executable, input, signal);
     return parseAnalyzerOutput(output, scope, settings);
@@ -103,6 +105,7 @@ export class PythonAnalyzer implements OnModuleDestroy {
   }
 
   private execute(mode: string, executable: string | undefined, input: string, signal: AbortSignal): Promise<string> {
+    if (Buffer.byteLength(input, 'utf8') > maxAnalyzerInputBytes) throw new AnalyzerError('analyzer_input_limit');
     return new Promise((accept, reject) => {
       const child = spawn(
         this.config.pythonExecutable,
