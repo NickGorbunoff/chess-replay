@@ -4,5 +4,5 @@ coverage/
 src/generated/
 prisma/migrations/
 package-lock.json
-frontend/
-analysis/
+/frontend/
+/analysis/

@@ -16,8 +16,7 @@ const settingsRules = {
 export type AnalysisSettings = Record<keyof typeof settingsRules, number>;
 
 export type Evaluation =
-  | { kind: 'cp'; value: number; winning: null }
-  | { kind: 'mate'; value: number; winning: boolean };
+  { kind: 'cp'; value: number; winning: null } | { kind: 'mate'; value: number; winning: boolean };
 
 export interface TrainingLine {
   move: string;
@@ -61,7 +60,10 @@ export type AnalyzerErrorCode =
   | 'analysis_cancelled';
 
 export class AnalyzerError extends Error {
-  constructor(readonly code: AnalyzerErrorCode, options?: ErrorOptions) {
+  constructor(
+    readonly code: AnalyzerErrorCode,
+    options?: ErrorOptions,
+  ) {
     super(code, options);
     this.name = 'AnalyzerError';
   }
@@ -84,9 +86,16 @@ export function readSettings(value: unknown, useDefaults = true): AnalysisSettin
   function setting(key: keyof AnalysisSettings): number {
     const rule = settingsRules[key];
     const raw = useDefaults && !Object.hasOwn(values, key) ? rule.default : values[key];
-    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0 ||
-        raw > rule.max || (rule.integer && !Number.isInteger(raw))) {
-      throw new Error(`${key} must be a positive ${rule.integer ? 'integer' : 'number'} up to ${rule.max}`);
+    if (
+      typeof raw !== 'number' ||
+      !Number.isFinite(raw) ||
+      raw <= 0 ||
+      raw > rule.max ||
+      (rule.integer && !Number.isInteger(raw))
+    ) {
+      throw new Error(
+        `${key} must be a positive ${rule.integer ? 'integer' : 'number'} up to ${rule.max}`,
+      );
     }
     return raw;
   }
@@ -102,7 +111,10 @@ export function readSettings(value: unknown, useDefaults = true): AnalysisSettin
   };
 }
 
-export function readAnalysisRequest(value: unknown): { scope: AnalysisScope; settings: AnalysisSettings } {
+export function readAnalysisRequest(value: unknown): {
+  scope: AnalysisScope;
+  settings: AnalysisSettings;
+} {
   if (!isRecord(value) || Object.keys(value).some((key) => key !== 'scope' && key !== 'settings')) {
     throw new Error('Expected an object with optional scope and settings');
   }
@@ -122,88 +134,178 @@ export function readEvaluation(value: unknown): Evaluation {
   if (value.kind === 'cp' && value.winning === null) {
     return { kind: 'cp', value: value.value, winning: null };
   }
-  if (value.kind === 'mate' && typeof value.winning === 'boolean' &&
-      (value.value === 0 || (value.value > 0) === value.winning)) {
+  if (
+    value.kind === 'mate' &&
+    typeof value.winning === 'boolean' &&
+    (value.value === 0 || value.value > 0 === value.winning)
+  ) {
     return { kind: 'mate', value: value.value, winning: value.winning };
   }
   return invalidOutput();
 }
 
 export function isUciMove(value: unknown): value is string {
-  return typeof value === 'string' && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(value) &&
-    value.slice(0, 2) !== value.slice(2, 4);
+  return (
+    typeof value === 'string' &&
+    /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(value) &&
+    value.slice(0, 2) !== value.slice(2, 4)
+  );
 }
 
 function validFen(value: unknown, color: PlayerColor, moveNumber: number): value is string {
   if (typeof value !== 'string' || value.length > 128) return false;
   const [board, turn, castling, ep, halfmoves, fullmoves, ...extra] = value.split(' ');
-  if (board === undefined || ep === undefined || halfmoves === undefined || fullmoves === undefined) return false;
+  if (board === undefined || ep === undefined || halfmoves === undefined || fullmoves === undefined)
+    return false;
   const ranks = board.split('/');
-  return extra.length === 0 && ranks.length === 8 &&
-    ranks.every((rank) => /^[prnbqkPRNBQK1-8]+$/.test(rank) &&
-      [...rank].reduce((width, char) => width + (Number(char) || 1), 0) === 8) &&
+  return (
+    extra.length === 0 &&
+    ranks.length === 8 &&
+    ranks.every(
+      (rank) =>
+        /^[prnbqkPRNBQK1-8]+$/.test(rank) &&
+        [...rank].reduce((width, char) => width + (Number(char) || 1), 0) === 8,
+    ) &&
     turn === (color === 'white' ? 'w' : 'b') &&
     (castling === '-' || (!!castling && /^K?Q?k?q?$/.test(castling))) &&
     (ep === '-' || /^[a-h][36]$/.test(ep)) &&
-    /^\d+$/.test(halfmoves) && /^[1-9]\d*$/.test(fullmoves) && Number(fullmoves) === moveNumber;
+    /^\d+$/.test(halfmoves) &&
+    /^[1-9]\d*$/.test(fullmoves) &&
+    Number(fullmoves) === moveNumber
+  );
 }
 
 export function readTraining(value: unknown, playedMove: string): TrainingAssessment {
-  if (!isRecord(value) || !Array.isArray(value.lines) || value.lines.length > 5 ||
-      !Array.isArray(value.accepted_moves) || !value.accepted_moves.every(isUciMove)) return invalidOutput();
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.lines) ||
+    value.lines.length > 5 ||
+    !Array.isArray(value.accepted_moves) ||
+    !value.accepted_moves.every(isUciMove)
+  )
+    return invalidOutput();
 
   const lines = value.lines.map((line: unknown) => {
-    if (!isRecord(line) || !isUciMove(line.move) || !Array.isArray(line.variation) ||
-        !line.variation.every(isUciMove) || line.variation[0] !== line.move) return invalidOutput();
-    return { move: line.move, evaluation: readEvaluation(line.evaluation), variation: line.variation };
+    if (
+      !isRecord(line) ||
+      !isUciMove(line.move) ||
+      !Array.isArray(line.variation) ||
+      !line.variation.every(isUciMove) ||
+      line.variation[0] !== line.move
+    )
+      return invalidOutput();
+    return {
+      move: line.move,
+      evaluation: readEvaluation(line.evaluation),
+      variation: line.variation,
+    };
   });
   const moves = new Set(lines.map((line) => line.move));
-  if (moves.size !== lines.length || (moves.size && !moves.has(playedMove)) ||
-      new Set(value.accepted_moves).size !== value.accepted_moves.length ||
-      value.accepted_moves.some((move) => move === playedMove || !moves.has(move))) return invalidOutput();
+  if (
+    moves.size !== lines.length ||
+    (moves.size && !moves.has(playedMove)) ||
+    new Set(value.accepted_moves).size !== value.accepted_moves.length ||
+    value.accepted_moves.some((move) => move === playedMove || !moves.has(move))
+  )
+    return invalidOutput();
 
   return { lines, accepted_moves: value.accepted_moves };
 }
 
-function readCandidate(value: unknown, scope: AnalysisScope, settings: AnalysisSettings): MistakeCandidate {
+function readCandidate(
+  value: unknown,
+  scope: AnalysisScope,
+  settings: AnalysisSettings,
+): MistakeCandidate {
   if (!isRecord(value)) return invalidOutput();
-  const { ply, move_number: moveNumber, color, fen, played_move: playedMove, best_move: bestMove,
-    centipawn_loss: centipawnLoss, principal_variation: variation } = value;
-  if (!integer(ply, 1) || !integer(moveNumber, 1) || (color !== 'white' && color !== 'black') ||
-      (scope !== 'both' && scope !== color) || !validFen(fen, color, moveNumber) || !isUciMove(playedMove) ||
-      !isUciMove(bestMove) || bestMove === playedMove || !Array.isArray(variation) ||
-      !variation.every(isUciMove) || variation[0] !== bestMove ||
-      JSON.stringify(readSettings(value.settings, false)) !== JSON.stringify(settings)) return invalidOutput();
+  const {
+    ply,
+    move_number: moveNumber,
+    color,
+    fen,
+    played_move: playedMove,
+    best_move: bestMove,
+    centipawn_loss: centipawnLoss,
+    principal_variation: variation,
+  } = value;
+  if (
+    !integer(ply, 1) ||
+    !integer(moveNumber, 1) ||
+    (color !== 'white' && color !== 'black') ||
+    (scope !== 'both' && scope !== color) ||
+    !validFen(fen, color, moveNumber) ||
+    !isUciMove(playedMove) ||
+    !isUciMove(bestMove) ||
+    bestMove === playedMove ||
+    !Array.isArray(variation) ||
+    !variation.every(isUciMove) ||
+    variation[0] !== bestMove ||
+    JSON.stringify(readSettings(value.settings, false)) !== JSON.stringify(settings)
+  )
+    return invalidOutput();
   const bestEvaluation = readEvaluation(value.best_evaluation);
   const playedEvaluation = readEvaluation(value.played_evaluation);
-  if (centipawnLoss !== null && !integer(centipawnLoss, settings.threshold_cp)) return invalidOutput();
+  if (centipawnLoss !== null && !integer(centipawnLoss, settings.threshold_cp))
+    return invalidOutput();
   const bothCp = bestEvaluation.kind === 'cp' && playedEvaluation.kind === 'cp';
-  if (bothCp
-    ? centipawnLoss !== bestEvaluation.value - playedEvaluation.value
-    : centipawnLoss !== null) return invalidOutput();
+  if (
+    bothCp
+      ? centipawnLoss !== bestEvaluation.value - playedEvaluation.value
+      : centipawnLoss !== null
+  )
+    return invalidOutput();
 
-  return { ply, moveNumber, color, fen, playedMove, bestMove, bestEvaluation, playedEvaluation,
-    centipawnLoss, principalVariation: variation, training: readTraining(value.training, playedMove) };
+  return {
+    ply,
+    moveNumber,
+    color,
+    fen,
+    playedMove,
+    bestMove,
+    bestEvaluation,
+    playedEvaluation,
+    centipawnLoss,
+    principalVariation: variation,
+    training: readTraining(value.training, playedMove),
+  };
 }
 
-export function parseAnalyzerOutput(text: string, scope: AnalysisScope, settings: AnalysisSettings): AnalyzerResult {
+export function parseAnalyzerOutput(
+  text: string,
+  scope: AnalysisScope,
+  settings: AnalysisSettings,
+): AnalyzerResult {
   try {
     const payload: unknown = JSON.parse(text);
-    if (!isRecord(payload) || payload.version !== contractVersion ||
-        !integer(payload.analyzed_positions, 0, settings.max_positions) ||
-        typeof payload.engine_version !== 'string' || !/^[\x20-\x7e]{1,120}$/.test(payload.engine_version) ||
-        !payload.engine_version.trim() || !Array.isArray(payload.mistakes) ||
-        payload.mistakes.length > payload.analyzed_positions ||
-        JSON.stringify(readSettings(payload.settings, false)) !== JSON.stringify(settings)) return invalidOutput();
+    if (
+      !isRecord(payload) ||
+      payload.version !== contractVersion ||
+      !integer(payload.analyzed_positions, 0, settings.max_positions) ||
+      typeof payload.engine_version !== 'string' ||
+      !/^[\x20-\x7e]{1,120}$/.test(payload.engine_version) ||
+      !payload.engine_version.trim() ||
+      !Array.isArray(payload.mistakes) ||
+      payload.mistakes.length > payload.analyzed_positions ||
+      JSON.stringify(readSettings(payload.settings, false)) !== JSON.stringify(settings)
+    )
+      return invalidOutput();
 
-    const mistakes = payload.mistakes.map((value: unknown) => readCandidate(value, scope, settings));
-    if (mistakes.some((mistake, index) => {
-      const previous = mistakes[index - 1];
-      return previous !== undefined && previous.ply >= mistake.ply;
-    })) {
+    const mistakes = payload.mistakes.map((value: unknown) =>
+      readCandidate(value, scope, settings),
+    );
+    if (
+      mistakes.some((mistake, index) => {
+        const previous = mistakes[index - 1];
+        return previous !== undefined && previous.ply >= mistake.ply;
+      })
+    ) {
       return invalidOutput();
     }
-    return { engineVersion: payload.engine_version, positions: payload.analyzed_positions, mistakes };
+    return {
+      engineVersion: payload.engine_version,
+      positions: payload.analyzed_positions,
+      mistakes,
+    };
   } catch (error) {
     if (error instanceof AnalyzerError) throw error;
     throw new AnalyzerError('invalid_analyzer_output', { cause: error });

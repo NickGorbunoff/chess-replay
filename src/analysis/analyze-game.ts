@@ -5,10 +5,14 @@ import { contractVersion, type AnalysisScope, type AnalysisSettings } from './an
 import { AnalysisRepository } from './analysis.repository.js';
 import { GamesRepository } from '../games/games.repository.js';
 
-type AnalysisErrorCode = 'game_not_found' | 'analysis_not_found' | 'retry_not_available' | 'database_error';
+type AnalysisErrorCode =
+  'game_not_found' | 'analysis_not_found' | 'retry_not_available' | 'database_error';
 
 export class AnalysisError extends Error {
-  constructor(readonly code: AnalysisErrorCode, options?: ErrorOptions) {
+  constructor(
+    readonly code: AnalysisErrorCode,
+    options?: ErrorOptions,
+  ) {
     super(code, options);
     this.name = 'AnalysisError';
   }
@@ -26,18 +30,25 @@ export async function analysisDatabase<T>(operation: Promise<T>): Promise<T> {
 export class AnalyzeGame {
   private readonly revision = readAnalysisConfig().revision;
 
-  constructor(private readonly games: GamesRepository, private readonly analyses: AnalysisRepository) {}
+  constructor(
+    private readonly games: GamesRepository,
+    private readonly analyses: AnalysisRepository,
+  ) {}
 
   async register(gameId: string, scope: AnalysisScope, settings: AnalysisSettings) {
-    if (!await analysisDatabase(this.games.exists(gameId))) throw new AnalysisError('game_not_found');
+    if (!(await analysisDatabase(this.games.exists(gameId))))
+      throw new AnalysisError('game_not_found');
     const fingerprint = createHash('sha256')
       .update(JSON.stringify(['queued-v1', contractVersion, this.revision, settings]))
       .digest('hex');
-    return analysisDatabase(this.analyses.register(gameId, scope, fingerprint, settings, this.revision));
+    return analysisDatabase(
+      this.analyses.register(gameId, scope, fingerprint, settings, this.revision),
+    );
   }
 
   async list(gameId: string) {
-    if (!await analysisDatabase(this.games.exists(gameId))) throw new AnalysisError('game_not_found');
+    if (!(await analysisDatabase(this.games.exists(gameId))))
+      throw new AnalysisError('game_not_found');
     return analysisDatabase(this.analyses.list(gameId));
   }
 
