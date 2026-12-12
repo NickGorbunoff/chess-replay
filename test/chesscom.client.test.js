@@ -175,7 +175,7 @@ test('continues past empty and ineligible months and uses the canonical URL with
   const { client, calls } = mockClient([
     index,
     { games: [] },
-    { games: [{ ...game, time_class: 'daily' }] },
+    { games: [{ ...game, url: 'https://www.chess.com/game/live/987654321', time_class: 'daily' }] },
     {
       games: [withoutUuid],
     },
@@ -431,4 +431,62 @@ test('one archive uses one slot per canonical game and prefers its UUID', async 
       [game.uuid.toLowerCase(), `url:${older.url}`],
     );
   }
+});
+
+test('reconciles aliases across fetched archives before counting unique games', async () => {
+  const urlA = 'https://www.chess.com/game/live/9001';
+  const urlB = 'https://www.chess.com/game/live/9002';
+  const other = {
+    ...game,
+    uuid: undefined,
+    url: 'https://www.chess.com/game/live/9003',
+    end_time: game.end_time - 2,
+  };
+  for (const reverse of [false, true]) {
+    const first = { ...game, url: urlA, uuid: reverse ? game.uuid : undefined };
+    const second = {
+      ...game,
+      url: urlB,
+      uuid: reverse ? undefined : game.uuid,
+      end_time: game.end_time - 1,
+    };
+    const bridge = {
+      ...game,
+      url: reverse ? urlB : urlA,
+      uuid: game.uuid,
+      end_time: game.end_time - 1,
+    };
+    const { client, calls } = mockClient([
+      index,
+      { games: [first] },
+      { games: [second, bridge, other] },
+    ]);
+    const result = await client.findRecentEligibleGames(player, 2);
+    assert.deepEqual(
+      result.games.map((item) => item.externalGameId),
+      [game.uuid.toLowerCase(), `url:${other.url}`],
+    );
+    assert.equal(result.games[0].sourceUrl, urlA);
+    assert.equal(result.games[0].pgn, first.pgn);
+    assert.deepEqual(result.games[0].aliases, [urlB]);
+    assert.equal(calls.length, 3);
+  }
+});
+
+test('rejects conflicting UUID mappings across archives', async () => {
+  const { client } = mockClient([
+    index,
+    { games: [game] },
+    { games: [{ ...game, uuid: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa' }] },
+  ]);
+  await assert.rejects(
+    client.findRecentEligibleGames(player, 2),
+    expectCode('invalid_upstream_response', /conflicting UUIDs/),
+  );
+});
+
+test('does not fetch older archives after reaching the unique game limit', async () => {
+  const { client, calls } = mockClient([index, { games: [game] }]);
+  assert.equal((await client.findRecentEligibleGames(player, 1)).games.length, 1);
+  assert.equal(calls.length, 2);
 });
