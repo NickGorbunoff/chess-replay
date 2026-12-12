@@ -38,6 +38,7 @@ migration=$(compose ps -a -q migrate)
 test "$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$migration")" = exited:0
 compose exec -T frontend wget -qO- http://127.0.0.1:8080/training/history | grep -q '<title>ChessReplay</title>'
 compose exec -T frontend wget -qO- http://127.0.0.1:8080/api/health | grep -q '"database":"up"'
+compose exec -T frontend sh -ec 'test "$(id -u)" != 0 && test -w /var/cache/nginx && test -w /tmp && test -s /tmp/nginx.pid'
 compose exec -T api node -e 'if (process.getuid() === 0 || process.versions.node.split(".")[0] !== "24") process.exit(1)'
 compose exec -T worker node -e 'if (process.getuid() === 0) process.exit(1)'
 compose exec -T worker /opt/analyzer/bin/python -I -c 'import chess, chessreplay_analysis.cli, sys; assert sys.version_info[:2] == (3, 14); print("python-chess", chess.__version__)'
