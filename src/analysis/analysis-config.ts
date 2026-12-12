@@ -6,7 +6,8 @@ const projectRoot = fileURLToPath(new URL('../../', import.meta.url));
 export function readAnalysisConfig(env: NodeJS.ProcessEnv = process.env) {
   function text(name: string, fallback: string): string {
     const value = env[name] ?? fallback;
-    if (!value.trim() || value.includes('\0')) throw new Error(`${name} must be a non-empty string`);
+    if (!value.trim() || value.includes('\0'))
+      throw new Error(`${name} must be a non-empty string`);
     return value;
   }
 
@@ -22,7 +23,10 @@ export function readAnalysisConfig(env: NodeJS.ProcessEnv = process.env) {
   const directory = resolve(projectRoot, text('ANALYZER_DIRECTORY', 'analysis'));
   return {
     directory,
-    pythonExecutable: resolve(projectRoot, text('ANALYZER_PYTHON', resolve(directory, '.venv/bin/python'))),
+    pythonExecutable: resolve(
+      projectRoot,
+      text('ANALYZER_PYTHON', resolve(directory, '.venv/bin/python')),
+    ),
     stockfishExecutable: text('STOCKFISH_PATH', 'stockfish'),
     revision: text('ANALYZER_REVISION', '0.1.0'),
     timeoutMs: integer('ANALYZER_TIMEOUT_MS', 90_000, 900_000),

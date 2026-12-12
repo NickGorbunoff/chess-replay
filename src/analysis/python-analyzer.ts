@@ -6,8 +6,12 @@ import { delimiter, resolve } from 'node:path';
 import { Writable } from 'node:stream';
 import { Injectable, type OnModuleDestroy } from '@nestjs/common';
 import {
-  AnalyzerError, type AnalyzerResult, type AnalysisScope, type AnalysisSettings,
-  contractVersion, parseAnalyzerOutput,
+  AnalyzerError,
+  type AnalyzerResult,
+  type AnalysisScope,
+  type AnalysisSettings,
+  contractVersion,
+  parseAnalyzerOutput,
 } from './analysis-contract.js';
 import { readAnalysisConfig } from './analysis-config.js';
 import { maxAnalyzerInputBytes, maxPgnBytes } from '../games/game-limits.js';
@@ -21,8 +25,13 @@ interface EngineTarget {
 }
 
 function hasErrorCode(error: unknown, ...codes: string[]): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error &&
-    typeof error.code === 'string' && codes.includes(error.code);
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    codes.includes(error.code)
+  );
 }
 
 async function hashExecutable(path: string): Promise<string> {
@@ -47,8 +56,12 @@ export class PythonAnalyzer implements OnModuleDestroy {
 
   async prepare(): Promise<EngineTarget> {
     const name = this.config.stockfishExecutable;
-    const locations = name.includes('/') ? [resolve(name)] :
-      (process.env.PATH ?? '').split(delimiter).filter(Boolean).map((directory) => resolve(directory, name));
+    const locations = name.includes('/')
+      ? [resolve(name)]
+      : (process.env.PATH ?? '')
+          .split(delimiter)
+          .filter(Boolean)
+          .map((directory) => resolve(directory, name));
 
     for (const location of locations) {
       try {
@@ -56,7 +69,14 @@ export class PythonAnalyzer implements OnModuleDestroy {
         await access(executable, constants.X_OK);
         const info = await stat(executable, { bigint: true });
         if (info.isFile()) {
-          const stamp = [executable, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+          const stamp = [
+            executable,
+            info.dev,
+            info.ino,
+            info.size,
+            info.mtimeNs,
+            info.ctimeNs,
+          ].join(':');
           if (this.cachedEngine?.stamp !== stamp) {
             this.cachedEngine = { stamp, identity: hashExecutable(executable) };
           }
@@ -77,25 +97,45 @@ export class PythonAnalyzer implements OnModuleDestroy {
   }
 
   async run(
-    target: EngineTarget, pgn: string, scope: AnalysisScope, settings: AnalysisSettings, cancellation: AbortSignal,
+    target: EngineTarget,
+    pgn: string,
+    scope: AnalysisScope,
+    settings: AnalysisSettings,
+    cancellation: AbortSignal,
   ): Promise<AnalyzerResult> {
-    if (!target.executable || process.platform === 'win32') throw new AnalyzerError('analyzer_unavailable');
+    if (!target.executable || process.platform === 'win32')
+      throw new AnalyzerError('analyzer_unavailable');
     const signal = AbortSignal.any([cancellation, this.shutdown.signal]);
     if (signal.aborted) throw new AnalyzerError('analysis_cancelled');
 
-    if (Buffer.byteLength(pgn, 'utf8') > maxPgnBytes) throw new AnalyzerError('analyzer_input_limit');
-    const input = JSON.stringify({ version: contractVersion, pgn, side: scope === 'both' ? undefined : scope, settings });
+    if (Buffer.byteLength(pgn, 'utf8') > maxPgnBytes)
+      throw new AnalyzerError('analyzer_input_limit');
+    const input = JSON.stringify({
+      version: contractVersion,
+      pgn,
+      side: scope === 'both' ? undefined : scope,
+      settings,
+    });
     const output = await this.execute('--json-input', target.executable, input, signal);
     return parseAnalyzerOutput(output, scope, settings);
   }
 
-  async puzzle(request: object, cancellation: AbortSignal, target?: EngineTarget): Promise<unknown> {
+  async puzzle(
+    request: object,
+    cancellation: AbortSignal,
+    target?: EngineTarget,
+  ): Promise<unknown> {
     if (process.platform === 'win32' || (target && !target.executable)) {
       throw new AnalyzerError('analyzer_unavailable');
     }
     const signal = AbortSignal.any([cancellation, this.shutdown.signal]);
     if (signal.aborted) throw new AnalyzerError('analysis_cancelled');
-    const output = await this.execute('--puzzle-json', target?.executable, JSON.stringify(request), signal);
+    const output = await this.execute(
+      '--puzzle-json',
+      target?.executable,
+      JSON.stringify(request),
+      signal,
+    );
     try {
       const payload: unknown = JSON.parse(output);
       return payload;
@@ -104,13 +144,28 @@ export class PythonAnalyzer implements OnModuleDestroy {
     }
   }
 
-  private execute(mode: string, executable: string | undefined, input: string, signal: AbortSignal): Promise<string> {
-    if (Buffer.byteLength(input, 'utf8') > maxAnalyzerInputBytes) throw new AnalyzerError('analyzer_input_limit');
+  private execute(
+    mode: string,
+    executable: string | undefined,
+    input: string,
+    signal: AbortSignal,
+  ): Promise<string> {
+    if (Buffer.byteLength(input, 'utf8') > maxAnalyzerInputBytes)
+      throw new AnalyzerError('analyzer_input_limit');
     return new Promise((accept, reject) => {
       const child = spawn(
         this.config.pythonExecutable,
-        ['-I', '-X', 'utf8', '-m', 'chessreplay_analysis.cli', mode, '--control-fd', '3',
-          ...(executable ? ['--stockfish', executable] : [])],
+        [
+          '-I',
+          '-X',
+          'utf8',
+          '-m',
+          'chessreplay_analysis.cli',
+          mode,
+          '--control-fd',
+          '3',
+          ...(executable ? ['--stockfish', executable] : []),
+        ],
         {
           cwd: this.config.directory,
           detached: true,
@@ -134,7 +189,8 @@ export class PythonAnalyzer implements OnModuleDestroy {
           process.kill(-child.pid, 'SIGKILL');
           groupSignaled = true;
         } catch (error) {
-          if (!hasErrorCode(error, 'ESRCH')) return new AnalyzerError('analyzer_failed', { cause: error });
+          if (!hasErrorCode(error, 'ESRCH'))
+            return new AnalyzerError('analyzer_failed', { cause: error });
         }
         return undefined;
       };
@@ -165,7 +221,10 @@ export class PythonAnalyzer implements OnModuleDestroy {
         control.end('cancel\n');
       };
       const abort = () => stop(new AnalyzerError('analysis_cancelled'));
-      const timer = setTimeout(() => stop(new AnalyzerError('analyzer_timeout')), this.config.timeoutMs);
+      const timer = setTimeout(
+        () => stop(new AnalyzerError('analyzer_timeout')),
+        this.config.timeoutMs,
+      );
       const cleanup = () => {
         clearTimeout(timer);
         clearTimeout(fallback);
@@ -184,8 +243,12 @@ export class PythonAnalyzer implements OnModuleDestroy {
         if (stderrBytes > this.config.stderrBytes) stop(new AnalyzerError('analyzer_output_limit'));
       });
       const brokenStream = () => stop(new AnalyzerError('analyzer_failed'));
-      control?.on('error', () => { if (failure && fallback) forceStop(); });
-      child.stdin.on('error', () => { inputFailed = true; });
+      control?.on('error', () => {
+        if (failure && fallback) forceStop();
+      });
+      child.stdin.on('error', () => {
+        inputFailed = true;
+      });
       child.stdout.on('error', brokenStream);
       child.stderr.on('error', brokenStream);
       child.once('error', () => stop(new AnalyzerError('analyzer_unavailable')));
@@ -197,7 +260,8 @@ export class PythonAnalyzer implements OnModuleDestroy {
         }
         if (failure || code !== 0 || inputFailed) {
           const cleanupError = killGroup();
-          const reason = code === 2 ? 'invalid_pgn' : code === 4 ? 'analyzer_timeout' : 'analyzer_failed';
+          const reason =
+            code === 2 ? 'invalid_pgn' : code === 4 ? 'analyzer_timeout' : 'analyzer_failed';
           reject(cleanupError ?? failure ?? new AnalyzerError(reason));
           return;
         }

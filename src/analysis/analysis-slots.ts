@@ -10,6 +10,8 @@ export class AnalysisSlots {
   acquire(): (() => void) | undefined {
     if (this.active >= this.analyzer.config.concurrency) return undefined;
     this.active++;
-    return () => { this.active--; };
+    return () => {
+      this.active--;
+    };
   }
 }
