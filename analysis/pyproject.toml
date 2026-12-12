@@ -9,7 +9,7 @@ requires-python = ">=3.14,<3.15"
 dependencies = ["python-chess==1.999", "chess==1.11.2"]
 
 [project.optional-dependencies]
-dev = ["pytest==9.0.2", "ruff==0.14.10", "mypy==1.19.1"]
+dev = ["pytest==9.0.3", "ruff==0.14.10", "mypy==1.19.1"]
 
 [project.scripts]
 chessreplay-analyze = "chessreplay_analysis.cli:main"
