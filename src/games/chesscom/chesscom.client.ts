@@ -341,7 +341,10 @@ export class ChessComClient {
 
     const deadline = AbortSignal.timeout(this.deadlineMs);
     const months = await this.getArchiveMonths(player, deadline);
-    const games: RecentGamesResult['games'] = [];
+    let games: RecentGamesResult['games'] = [];
+    const candidates: NewGame[] = [];
+    const uuidByUrl = new Map<string, string>();
+    const urlsByUuid = new Map<string, Set<string>>();
 
     for (const month of months.slice(0, this.maxArchives)) {
       let archive;
@@ -358,9 +361,7 @@ export class ChessComClient {
         throw error;
       }
 
-      const candidates = archive.flatMap((game) => toEligibleGame(game, player) ?? []);
-      const uuidByUrl = new Map<string, string>();
-      const urlsByUuid = new Map<string, Set<string>>();
+      candidates.push(...archive.flatMap((game) => toEligibleGame(game, player) ?? []));
       for (const { url, uuid } of archive) {
         if (!uuid) continue;
         const knownUuid = uuidByUrl.get(url);
@@ -372,44 +373,26 @@ export class ChessComClient {
         urls.add(url);
         urlsByUuid.set(uuid, urls);
       }
-      for (const game of candidates) {
-        game.externalGameId = uuidByUrl.get(game.sourceUrl) ?? game.externalGameId;
-      }
-      candidates.sort((a, b) => {
+      const reconciled = candidates.map((game) => ({
+        ...game,
+        externalGameId: uuidByUrl.get(game.sourceUrl) ?? game.externalGameId,
+      }));
+      reconciled.sort((a, b) => {
         const byEndTime = b.endedAt.getTime() - a.endedAt.getTime();
         if (byEndTime) return byEndTime;
         if (a.externalGameId !== b.externalGameId)
           return a.externalGameId < b.externalGameId ? -1 : 1;
         return a.sourceUrl < b.sourceUrl ? -1 : Number(a.sourceUrl !== b.sourceUrl);
       });
-      for (const game of candidates) {
-        const sameUrl = games.find(
-          (selected) =>
-            selected.sourceUrl === game.sourceUrl || selected.aliases?.includes(game.sourceUrl),
-        );
-        const sameId = games.find((selected) => selected.externalGameId === game.externalGameId);
-        if (
-          sameUrl &&
-          sameUrl.externalGameId !== game.externalGameId &&
-          !game.externalGameId.startsWith('url:')
-        ) {
-          if (!sameUrl.externalGameId.startsWith('url:')) {
-            throw invalidResponse('Chess.com returned conflicting UUIDs for one game URL');
-          }
-          if (!sameId) sameUrl.externalGameId = game.externalGameId;
-        }
-        if (sameUrl || sameId) continue;
-        games.push(game);
-        if (games.length === limit) break;
+      const unique = new Map<string, NewGame>();
+      for (const game of reconciled) {
+        if (!unique.has(game.externalGameId)) unique.set(game.externalGameId, game);
       }
-      for (const game of games) {
+      games = [...unique.values()].slice(0, limit).map((game) => {
         const urls = urlsByUuid.get(game.externalGameId);
-        if (!urls) continue;
-        const aliases = [...new Set([...(game.aliases ?? []), ...urls])]
-          .filter((url) => url !== game.sourceUrl)
-          .sort();
-        if (aliases.length) game.aliases = aliases;
-      }
+        const aliases = urls && [...urls].filter((url) => url !== game.sourceUrl).sort();
+        return aliases?.length ? { ...game, aliases } : game;
+      });
       if (games.length === limit) return { games, scanStatus: 'complete' };
     }
 

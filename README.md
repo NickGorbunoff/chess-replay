@@ -669,8 +669,11 @@ Committed exercises and counts remain available in the meantime.
   counts, confirmed puzzle IDs, rejections, and `nextAfterPly` when a bounded
   page has more candidates. The total is available once the worker counts
   eligible candidates. A failed operation may contain successful results.
-- `GET /analyses/:id/puzzle-generations` returns the last 20 operations, newest
-  first. `POST /puzzle-generations/:id/retry` returns 202 for a retryable failure.
+- `GET /analyses/:id/puzzle-generations` returns at most 20 operations, ordered
+  by creation time descending and ID descending as a tie-breaker. If the latest 20
+  do not include the full-generation operation (`limit=0`, `afterPly=0`), an
+  older full-generation operation replaces the twentieth entry. If none exists,
+  the latest 20 are returned unchanged. `POST /puzzle-generations/:id/retry` returns 202 for a retryable failure.
   Retry resumes that operation and preserves its progress and puzzle IDs.
 - `GET /puzzles` lists both exercise modes by default. Free practice can request
   only review exercises with `mode=review`. Filter by `gameId` and/or `username` of the player to

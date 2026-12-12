@@ -1533,6 +1533,37 @@ async function puzzleAnalysis(t, key, mistakes = [assessment(candidate())]) {
   return { stored, analysis };
 }
 
+test('generation history retains an older full operation within its 20-entry limit', async (t) => {
+  const { analysis } = await puzzleAnalysis(t, 'generation-history-limit');
+  await stopWorker();
+  try {
+    const base = Date.parse('2026-01-01T00:00:00Z');
+    const ids = Array.from({ length: 22 }, () => randomUUID());
+    await client.backgroundOperation.createMany({
+      data: ids.map((id, index) => ({
+        id,
+        analysisId: analysis.id,
+        kind: 'GENERATION',
+        revision: 'test',
+        afterPly: index,
+        lastPly: index,
+        limit: index === 0 ? 0 : 1,
+        createdAt: new Date(base + index * 1000),
+      })),
+    });
+    const history = await request(`/analyses/${analysis.id}/puzzle-generations`);
+    assert.equal(history.length, 20);
+    assert.deepEqual(
+      history.map(({ id }) => id),
+      [...ids.slice(3).reverse(), ids[0]],
+    );
+    assert.equal(history.at(-1).limit, 0);
+    assert.equal(history.at(-1).afterPly, 0);
+  } finally {
+    await startWorker();
+  }
+});
+
 test('generation detail, history, and repeat registration share a consistent snapshot', async (t) => {
   const { analysis } = await puzzleAnalysis(t, 'generation-snapshot');
   const writer = new pg.Client({

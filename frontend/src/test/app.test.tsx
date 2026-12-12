@@ -210,7 +210,14 @@ describe('Dashboard and games', () => {
         if (url.pathname === `/api/games/${gameId}`) return { ...game, pgn };
         if (url.pathname.endsWith('/analyses')) return [analysis];
         if (url.pathname.endsWith('/puzzle-generations'))
-          return [{ ...generation, limit: 1 }, full];
+          return [
+            ...Array.from({ length: 19 }, (_, i) => ({
+              ...generation,
+              id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`,
+              limit: 1,
+            })),
+            full,
+          ];
         if (url.pathname === `/api/analyses/${analysisId}`) return { ...analysis, mistakes: [] };
         return full;
       });
