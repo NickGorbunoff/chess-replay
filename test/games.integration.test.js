@@ -1545,6 +1545,8 @@ test('generation history retains an older full operation within its 20-entry lim
         analysisId: analysis.id,
         kind: 'GENERATION',
         revision: 'test',
+        status: 'COMPLETED',
+        completedAt: new Date(base + index * 1000),
         afterPly: index,
         lastPly: index,
         limit: index === 0 ? 0 : 1,
