@@ -74,6 +74,8 @@ export const analysisRun = z.object({
 export const acceptedRetry = z.object({ id, status: z.literal('QUEUED'), statusUrl: z.string() });
 export const generation = z.object({
   id,
+  limit: count,
+  afterPly: count,
   status: operationStatus,
   attempts: count,
   failureCode: z.string().nullable(),
@@ -110,6 +112,7 @@ export const checked = z.object({
 });
 export const exerciseReview = z.object({
   playedMove: uci,
+  evaluationQuality: z.literal('unverified').optional(),
   lines: z.array(z.object({ move: uci, evaluation, variation: z.array(uci).min(1) })),
 });
 export const apiError = z.object({

@@ -1,8 +1,9 @@
 import { defineConfig, devices } from '@playwright/test';
+import { testApiPrefix, testOrigin } from './e2e/test-server';
 
 export default defineConfig({
   testDir: './e2e',
-  use: { baseURL: 'http://127.0.0.1:5173', trace: 'retain-on-failure' },
+  use: { baseURL: testOrigin, trace: 'retain-on-failure', serviceWorkers: 'block' },
   projects: [
     {
       name: 'desktop',
@@ -21,8 +22,9 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: 'npm run dev',
-    url: 'http://127.0.0.1:5173',
-    reuseExistingServer: !process.env.CI,
+    command: 'npm run dev -- --config e2e/vite.config.ts',
+    url: testOrigin,
+    env: { VITE_API_BASE_URL: testApiPrefix, API_PROXY_TARGET: '' },
+    reuseExistingServer: false,
   },
 });

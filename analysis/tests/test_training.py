@@ -11,9 +11,13 @@ from chessreplay_analysis.training import assess_training, improves, near_best
 FEN = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4"
 
 
-@pytest.mark.parametrize("match_depth", [True, False])
+@pytest.mark.parametrize(
+    ("match_depth", "bound"),
+    [(True, ""), (False, ""), (True, "lowerbound"), (True, "upperbound"), (True, "mate")],
+)
 def test_assessment_rates_comparable_moves_and_leaves_incomplete_searches_for_review(
     match_depth: bool,
+    bound: str,
 ) -> None:
     def line(move: str, cp: int, depth: int) -> chess.engine.InfoDict:
         return {
@@ -26,6 +30,13 @@ def test_assessment_rates_comparable_moves_and_leaves_incomplete_searches_for_re
     close = line("h5g6", 300, 12)
     weak = line("h5h6", 220, 12)
     played = line("h5h3", 100, 12 if match_depth else 11)
+    if bound == "lowerbound":
+        best["lowerbound"] = True
+    elif bound == "upperbound":
+        played["upperbound"] = True
+    elif bound == "mate":
+        best["score"] = chess.engine.PovScore(chess.engine.Mate(1), chess.WHITE)
+        best["upperbound"] = True
     engine = Mock(spec=chess.engine.SimpleEngine)
     engine.analyse.side_effect = [[best, close, weak], [best, close, weak, played]]
 
@@ -37,7 +48,7 @@ def test_assessment_rates_comparable_moves_and_leaves_incomplete_searches_for_re
         12,
         150,
     )
-    assert response.accepted_moves == (("h5f7", "h5g6") if match_depth else ())
+    assert response.accepted_moves == (("h5f7", "h5g6") if match_depth and not bound else ())
     assert [entry.move for entry in response.lines] == ["h5f7", "h5g6", "h5h6", "h5h3"]
     discovery, comparison = engine.analyse.call_args_list
     assert discovery.kwargs["game"] is not comparison.kwargs["game"]

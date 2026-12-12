@@ -104,6 +104,8 @@ export const dueTrainingPuzzle = {
 export const generationId = 'c0d8e6e2-a8f7-4e12-8147-4a369742f64b';
 export const generation = {
   id: generationId,
+  limit: 0,
+  afterPly: 0,
   status: 'COMPLETED',
   attempts: 1,
   retryable: false,

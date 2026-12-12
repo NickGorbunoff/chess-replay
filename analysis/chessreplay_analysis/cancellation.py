@@ -1,6 +1,7 @@
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from select import select
 from threading import Event, Lock, Thread
 
 import chess.engine
@@ -17,24 +18,43 @@ class Cancellation:
         self._engine: chess.engine.SimpleEngine | None = None
 
     def watch(self, fd: int) -> None:
-        Thread(target=self._read_command, args=(fd,), daemon=True).start()
-
-    def _read_command(self, fd: int) -> None:
-        with os.fdopen(fd, "rb") as control:
-            if control.readline(8) != b"cancel\n":
+        # pass_fds may leave the descriptor inheritable in Python.
+        os.set_inheritable(fd, False)
+        prefix = b""
+        if select([fd], [], [], 0)[0]:
+            prefix = os.read(fd, 1)
+            if not prefix:
+                os.close(fd)
+                self._requested.set()
                 return
+        Thread(target=self._read_command, args=(fd, prefix), daemon=True).start()
+
+    def _read_command(self, fd: int, prefix: bytes) -> None:
+        with os.fdopen(fd, "rb") as control:
+            command = prefix + control.readline(8 - len(prefix))
+            while command and command != b"cancel\n":
+                command = control.readline(8)
         with self._lock:
             self._requested.set()
             engine = self._engine
         if engine is not None:
+            if not command:
+                engine.close()
+                return
             try:
                 engine.quit()
-            except (TimeoutError, chess.engine.EngineTerminatedError):
-                # The main thread waits for the engine exit; Node bounds that wait.
+            except TimeoutError:
+                engine.close()
+            except chess.engine.EngineTerminatedError:
+                # The main thread waits for the engine exit.
                 return
 
+    @property
+    def requested(self) -> bool:
+        return self._requested.is_set()
+
     def check(self) -> None:
-        if self._requested.is_set():
+        if self.requested:
             raise AnalysisCancelled
 
     @contextmanager
@@ -44,7 +64,7 @@ class Cancellation:
             already_requested = self._requested.is_set()
         try:
             if already_requested:
-                engine.quit()
+                engine.close()
                 raise AnalysisCancelled
             yield
         finally:

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ChessComClient, ChessComError } from '../dist/games/chesscom/chesscom.client.js';
@@ -60,6 +63,60 @@ test('rejects invalid input without making an HTTP request', async () => {
   await assert.rejects(client.findLatestEligibleGame('../other'), RangeError);
   await assert.rejects(client.getMonthlyGames(player, '2026/13'), RangeError);
   assert.equal(calls.length, 0);
+});
+
+test('limits streamed decoded bytes at the exact boundary and keeps the next request usable', async () => {
+  const json = JSON.stringify(index);
+  const bytes = Buffer.byteLength(json);
+  const { client } = mockClient(
+    [new Response(json), new Response(json + ' '), new Response(json)],
+    {
+      maxIndexBytes: bytes,
+    },
+  );
+  assert.equal((await client.getArchiveMonths(player)).length, 3);
+  await assert.rejects(
+    client.getArchiveMonths(player),
+    expectCode('invalid_upstream_response', /size limit/),
+  );
+  assert.equal((await client.getArchiveMonths(player)).length, 3);
+});
+
+test('uses decoded byte size for a compressed, chunked archive response', async (t) => {
+  const json = JSON.stringify(month);
+  const body = gzipSync(json);
+  const maxArchiveBytes = Buffer.byteLength(json) - 1;
+  assert.ok(body.length < maxArchiveBytes);
+  const server = createServer((_request, response) => {
+    response.setHeader('content-encoding', 'gzip');
+    response.write(body.subarray(0, 10));
+    response.end(body.subarray(10));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const localUrl = `http://127.0.0.1:${server.address().port}`;
+  const client = new ChessComClient({ userAgent, maxArchiveBytes }, (_url, init) =>
+    fetch(localUrl, init),
+  );
+  await assert.rejects(
+    client.getMonthlyGames(player, '2026/11'),
+    expectCode('invalid_upstream_response', /size limit/),
+  );
+});
+
+test('rejects oversized UTF-8 PGN and preserves a PGN exactly at the boundary', async () => {
+  const pgn = game.pgn + ' {é}';
+  const maxPgnBytes = Buffer.byteLength(pgn);
+  const { client } = mockClient(
+    [{ games: [{ ...game, pgn: pgn + ' ' }] }, { games: [{ ...game, pgn }] }],
+    { maxPgnBytes },
+  );
+  await assert.rejects(
+    client.getMonthlyGames(player, '2026/11'),
+    expectCode('invalid_upstream_response', /PGN exceeded/),
+  );
+  assert.equal((await client.getMonthlyGames(player, '2026/11'))[0].pgn, pgn);
 });
 
 test('chooses the latest eligible game from unsorted data and breaks ties by source ID', async () => {

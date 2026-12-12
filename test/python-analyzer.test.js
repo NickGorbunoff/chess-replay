@@ -19,6 +19,13 @@ const fixture = fileURLToPath(new URL('./fixtures/analyzer-process.cjs', import.
 const pgn = '[Result "1-0"]\n\n1. e4 e5 1-0\n';
 const exec = promisify(execFile);
 
+test('rejects oversized legacy PGN before launching Python', async () => {
+  const analyzer = new PythonAnalyzer();
+  await assert.rejects(analyzer.run(target, 'é'.repeat(131_073), 'both', settings, signal), {
+    code: 'analyzer_input_limit',
+  });
+});
+
 async function makeAnalyzer(t, overrides = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'chessreplay-process-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

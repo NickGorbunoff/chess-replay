@@ -1,4 +1,5 @@
 import { addAbortListener } from 'node:events';
+import { maxPgnBytes } from '../game-limits.js';
 import type { NewGame } from '../games.repository.js';
 
 const apiOrigin = 'https://api.chess.com';
@@ -11,6 +12,9 @@ export interface ChessComClientOptions {
   requestTimeoutMs?: number;
   deadlineMs?: number;
   maxArchives?: number;
+  maxIndexBytes?: number;
+  maxArchiveBytes?: number;
+  maxPgnBytes?: number;
 }
 
 export type ChessComErrorCode =
@@ -49,7 +53,7 @@ export type LatestGameResult = { kind: 'found'; game: NewGame } | { kind: 'no_el
 export type ArchiveScanStatus = 'complete' | 'archive_limit_reached' | 'deadline_reached';
 
 export interface RecentGamesResult {
-  games: NewGame[];
+  games: (NewGame & { aliases?: string[] })[];
   scanStatus: ArchiveScanStatus;
 }
 
@@ -71,6 +75,57 @@ function playerPath(username: string): string {
 
 function invalidResponse(message: string, cause?: unknown): ChessComError {
   return new ChessComError('invalid_upstream_response', message, { cause });
+}
+
+async function boundedJson(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<unknown> {
+  if (!response.body) throw invalidResponse('Chess.com returned an empty response');
+  const reader = response.body.getReader();
+  let subscription: ReturnType<typeof addAbortListener> | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    subscription = addAbortListener(signal, () => reject(signal.reason));
+  });
+  async function read() {
+    let buffer = Buffer.alloc(0);
+    let bytes = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (done) break;
+      const required = bytes + value.byteLength;
+      if (required > maxBytes) throw invalidResponse('Chess.com response exceeded the size limit');
+      if (required > buffer.length) {
+        const capacity = Math.min(maxBytes, Math.max(required, 8_192, buffer.length * 2));
+        const grown = Buffer.alloc(capacity);
+        buffer.copy(grown, 0, 0, bytes);
+        buffer = grown;
+      }
+      buffer.set(value, bytes);
+      bytes = required;
+    }
+    const payload: unknown = JSON.parse(new TextDecoder().decode(buffer.subarray(0, bytes)));
+    return payload;
+  }
+  try {
+    return await Promise.race([read(), aborted]);
+  } catch (error) {
+    try {
+      await Promise.race([reader.cancel(), aborted]);
+    } catch (cause) {
+      if (error instanceof ChessComError)
+        throw new ChessComError(error.code, error.message, { cause });
+      throw new AggregateError([error, cause], 'Could not discard the Chess.com response', {
+        cause,
+      });
+    }
+    throw error;
+  } finally {
+    subscription?.[Symbol.dispose]();
+    reader.releaseLock();
+  }
 }
 
 function canonicalGameUrl(value: unknown): string | undefined {
@@ -178,6 +233,9 @@ export class ChessComClient {
   private readonly requestTimeoutMs: number;
   private readonly deadlineMs: number;
   private readonly maxArchives: number;
+  private readonly maxIndexBytes: number;
+  private readonly maxArchiveBytes: number;
+  private readonly maxPgnBytes: number;
   private requestQueue = Promise.resolve();
 
   constructor(
@@ -189,11 +247,17 @@ export class ChessComClient {
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5_000;
     this.deadlineMs = options.deadlineMs ?? 15_000;
     this.maxArchives = options.maxArchives ?? 6;
+    this.maxIndexBytes = options.maxIndexBytes ?? 256 * 1024;
+    this.maxArchiveBytes = options.maxArchiveBytes ?? 32 * 1024 * 1024;
+    this.maxPgnBytes = options.maxPgnBytes ?? maxPgnBytes;
 
     for (const [name, value] of Object.entries({
       requestTimeoutMs: this.requestTimeoutMs,
       deadlineMs: this.deadlineMs,
       maxArchives: this.maxArchives,
+      maxIndexBytes: this.maxIndexBytes,
+      maxArchiveBytes: this.maxArchiveBytes,
+      maxPgnBytes: this.maxPgnBytes,
     })) {
       if (!Number.isInteger(value) || value < 1 || value > 2_147_483_647) {
         throw new RangeError(
@@ -245,7 +309,12 @@ export class ChessComClient {
     if (!isRecord(payload) || !Array.isArray(payload.games)) {
       throw invalidResponse('Chess.com monthly archive must contain a games array');
     }
-    return payload.games.map(parseGame);
+    return payload.games.map((value: unknown, index) => {
+      const game = parseGame(value, index);
+      if (game.pgn !== undefined && Buffer.byteLength(game.pgn, 'utf8') > this.maxPgnBytes)
+        throw invalidResponse('Chess.com PGN exceeded the size limit');
+      return game;
+    });
   }
 
   async findLatestEligibleGame(username: string): Promise<LatestGameResult> {
@@ -272,7 +341,7 @@ export class ChessComClient {
 
     const deadline = AbortSignal.timeout(this.deadlineMs);
     const months = await this.getArchiveMonths(player, deadline);
-    const games: NewGame[] = [];
+    const games: RecentGamesResult['games'] = [];
 
     for (const month of months.slice(0, this.maxArchives)) {
       let archive;
@@ -291,24 +360,33 @@ export class ChessComClient {
 
       const candidates = archive.flatMap((game) => toEligibleGame(game, player) ?? []);
       const uuidByUrl = new Map<string, string>();
-      for (const game of candidates) {
-        if (game.externalGameId.startsWith('url:')) continue;
-        const uuid = uuidByUrl.get(game.sourceUrl);
-        if (uuid && uuid !== game.externalGameId) {
+      const urlsByUuid = new Map<string, Set<string>>();
+      for (const { url, uuid } of archive) {
+        if (!uuid) continue;
+        const knownUuid = uuidByUrl.get(url);
+        if (knownUuid && knownUuid !== uuid) {
           throw invalidResponse('Chess.com returned conflicting UUIDs for one game URL');
         }
-        uuidByUrl.set(game.sourceUrl, game.externalGameId);
+        uuidByUrl.set(url, uuid);
+        const urls = urlsByUuid.get(uuid) ?? new Set<string>();
+        urls.add(url);
+        urlsByUuid.set(uuid, urls);
       }
       for (const game of candidates) {
         game.externalGameId = uuidByUrl.get(game.sourceUrl) ?? game.externalGameId;
       }
       candidates.sort((a, b) => {
         const byEndTime = b.endedAt.getTime() - a.endedAt.getTime();
-        if (byEndTime || a.externalGameId === b.externalGameId) return byEndTime;
-        return a.externalGameId < b.externalGameId ? -1 : 1;
+        if (byEndTime) return byEndTime;
+        if (a.externalGameId !== b.externalGameId)
+          return a.externalGameId < b.externalGameId ? -1 : 1;
+        return a.sourceUrl < b.sourceUrl ? -1 : Number(a.sourceUrl !== b.sourceUrl);
       });
       for (const game of candidates) {
-        const sameUrl = games.find((selected) => selected.sourceUrl === game.sourceUrl);
+        const sameUrl = games.find(
+          (selected) =>
+            selected.sourceUrl === game.sourceUrl || selected.aliases?.includes(game.sourceUrl),
+        );
         const sameId = games.find((selected) => selected.externalGameId === game.externalGameId);
         if (
           sameUrl &&
@@ -322,8 +400,17 @@ export class ChessComClient {
         }
         if (sameUrl || sameId) continue;
         games.push(game);
-        if (games.length === limit) return { games, scanStatus: 'complete' };
+        if (games.length === limit) break;
       }
+      for (const game of games) {
+        const urls = urlsByUuid.get(game.externalGameId);
+        if (!urls) continue;
+        const aliases = [...new Set([...(game.aliases ?? []), ...urls])]
+          .filter((url) => url !== game.sourceUrl)
+          .sort();
+        if (aliases.length) game.aliases = aliases;
+      }
+      if (games.length === limit) return { games, scanStatus: 'complete' };
     }
 
     return {
@@ -393,7 +480,11 @@ export class ChessComClient {
         });
       }
 
-      const payload: unknown = await response.json();
+      const payload = await boundedJson(
+        response,
+        isArchiveIndex ? this.maxIndexBytes : this.maxArchiveBytes,
+        signal,
+      );
       signal.throwIfAborted();
       return payload;
     } catch (error) {

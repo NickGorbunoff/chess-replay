@@ -101,10 +101,16 @@ export class PuzzlesRepository {
     return { ...existing, created: false };
   }
 
-  async list(limit: number, after?: string, gameId?: string, username?: string) {
+  async list(
+    limit: number,
+    after?: string,
+    gameId?: string,
+    username?: string,
+    reviewOnly = false,
+  ) {
     const rows = await this.database.client.puzzle.findMany({
       where: {
-        ...viewable,
+        status: reviewOnly ? 'REVIEW' : viewable.status,
         fingerprint: exerciseFingerprint,
         ...(after && { id: { gt: after } }),
         ...(gameId && { mistake: { analysis: { gameId } } }),

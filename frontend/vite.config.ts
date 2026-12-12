@@ -4,7 +4,7 @@ import { defineConfig, loadEnv } from 'vite';
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const prefix = env.VITE_API_BASE_URL ?? '/api';
-  if (!/^\/[a-zA-Z0-9/_-]+$/.test(prefix) || prefix.startsWith('//') || prefix.endsWith('/')) {
+  if (!/^(?:\/[a-zA-Z0-9_-]+)+$/.test(prefix)) {
     throw new Error(
       'VITE_API_BASE_URL must be a same-origin path such as /api without a trailing slash',
     );

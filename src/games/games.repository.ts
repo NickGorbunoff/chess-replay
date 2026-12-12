@@ -37,7 +37,10 @@ export class GamesRepository {
     return (await this.insertIfAbsentWithStatus(game)).game;
   }
 
-  async insertIfAbsentWithStatus(game: NewGame): Promise<{ game: StoredGame; created: boolean }> {
+  async insertIfAbsentWithStatus(
+    game: NewGame,
+    aliases: readonly string[] = [],
+  ): Promise<{ game: StoredGame; created: boolean }> {
     const { provider, externalGameId, sourceUrl, pgn, whiteUsername, blackUsername, endedAt } =
       game;
     const data = {
@@ -49,7 +52,7 @@ export class GamesRepository {
       blackUsername,
       endedAt,
     };
-    if (provider === 'chess.com') return this.reconcileChessComGame(data);
+    if (provider === 'chess.com') return this.reconcileChessComGame(data, aliases);
 
     const [inserted] = await this.database.client.game.createManyAndReturn({
       data,
@@ -67,8 +70,10 @@ export class GamesRepository {
 
   private async reconcileChessComGame(
     data: NewGame,
+    aliases: readonly string[],
   ): Promise<{ game: StoredGame; created: boolean }> {
     const { provider, externalGameId, sourceUrl } = data;
+    const urls = [...new Set([sourceUrl, ...aliases])].sort();
     const hasUuid = !externalGameId.startsWith('url:');
     for (let attempt = 1; ; attempt++) {
       try {
@@ -77,19 +82,20 @@ export class GamesRepository {
             const byExternalId = await transaction.game.findUnique({
               where: { provider_externalGameId: { provider, externalGameId } },
             });
-            const alias = await transaction.chessComGameUrl.findUnique({
-              where: { url: sourceUrl },
+            const registered = await transaction.chessComGameUrl.findMany({
+              where: { url: { in: urls } },
               include: { game: true },
             });
-            if (byExternalId && alias && byExternalId.id !== alias.gameId)
+            const matched = byExternalId ?? registered[0]?.game;
+            if (matched && registered.some((entry) => entry.gameId !== matched.id))
               throw new GameIdentityConflictError();
 
-            let existing = byExternalId ?? alias?.game;
+            let existing = matched;
+            const created = !existing;
             if (!existing) {
               // The database registers the primary URL when a Chess.com game is inserted.
-              return { game: await transaction.game.create({ data }), created: true };
-            }
-            if (hasUuid && existing.externalGameId !== externalGameId) {
+              existing = await transaction.game.create({ data });
+            } else if (hasUuid && existing.externalGameId !== externalGameId) {
               if (!existing.externalGameId.startsWith('url:'))
                 throw new GameIdentityConflictError();
               existing = await transaction.game.update({
@@ -97,12 +103,16 @@ export class GamesRepository {
                 data: { externalGameId, updatedAt: existing.updatedAt },
               });
             }
-            if (!alias) {
-              await transaction.chessComGameUrl.create({
-                data: { url: sourceUrl, gameId: existing.id },
+            const known = new Set(registered.map(({ url }) => url));
+            if (created) known.add(sourceUrl);
+            const gameId = existing.id;
+            const missing = urls.filter((url) => !known.has(url));
+            if (missing.length) {
+              await transaction.chessComGameUrl.createMany({
+                data: missing.map((url) => ({ url, gameId })),
               });
             }
-            return { game: existing, created: false };
+            return { game: existing, created };
           },
           { isolationLevel: 'Serializable' },
         );

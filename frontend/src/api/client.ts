@@ -138,8 +138,18 @@ export const api = {
       signal,
       {},
     ),
-  puzzles: (username: string, limit: number, signal: AbortSignal, cursor?: string) =>
-    request(paged('/puzzles', username, limit, cursor), contract.puzzlePage, signal),
+  puzzles: (
+    username: string,
+    limit: number,
+    signal: AbortSignal,
+    cursor?: string,
+    reviewOnly = false,
+  ) =>
+    request(
+      paged('/puzzles', username, limit, cursor) + (reviewOnly ? '&mode=review' : ''),
+      contract.puzzlePage,
+      signal,
+    ),
   review: (id: string, signal: AbortSignal) =>
     request(`/puzzles/${encodeURIComponent(id)}/review`, contract.exerciseReview, signal),
   checkMove: (id: string, move: string, signal: AbortSignal) =>

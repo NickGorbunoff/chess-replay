@@ -71,6 +71,7 @@ services:
     environment:
       <<: [*database-url, *analyzer-environment]
       PORT: 3000
+      API_BIND_ADDRESS: 0.0.0.0
       CHESSCOM_USER_AGENT: ${CHESSCOM_USER_AGENT:-ChessReplay/0.1}
     depends_on:
       migrate:

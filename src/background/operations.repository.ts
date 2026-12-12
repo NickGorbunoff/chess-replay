@@ -47,7 +47,7 @@ export class OperationsRepository {
   constructor(private readonly database: DatabaseService) {}
 
   async registerGeneration(analysisId: string, limit: number, afterPly: number) {
-    return this.database.client.$transaction(async (tx) => {
+    const registration = await this.database.client.$transaction(async (tx) => {
       const analysis = await tx.analysis.findUnique({
         where: { id: analysisId },
         select: { status: true },
@@ -55,34 +55,60 @@ export class OperationsRepository {
       if (!analysis) return { error: 'analysis_not_found' } as const;
       if (analysis.status !== 'COMPLETED') return { error: 'analysis_not_completed' } as const;
       const key = { analysisId, kind: 'GENERATION' as const, afterPly, limit };
-      await tx.backgroundOperation.createMany({
+      const { count } = await tx.backgroundOperation.createMany({
         data: { ...key, revision: 'training-exercise-v1', lastPly: afterPly },
         skipDuplicates: true,
       });
+      if (!count) return { key };
       const row = await tx.backgroundOperation.findUniqueOrThrow({
         where: { analysisId_kind_afterPly_limit: key },
         include: generation,
       });
       return { operation: generationStatus(row) } as const;
     });
+    if (!registration.key) return registration;
+    const row = await this.readGenerationSnapshot((tx) =>
+      tx.backgroundOperation.findUniqueOrThrow({
+        where: { analysisId_kind_afterPly_limit: registration.key },
+        include: generation,
+      }),
+    );
+    return { operation: generationStatus(row) };
   }
 
   async generation(id: string) {
-    const row = await this.database.client.backgroundOperation.findUnique({
-      where: { id, kind: 'GENERATION' },
-      include: generation,
-    });
+    const row = await this.readGenerationSnapshot((tx) =>
+      tx.backgroundOperation.findUnique({
+        where: { id, kind: 'GENERATION' },
+        include: generation,
+      }),
+    );
     return row && generationStatus(row);
   }
 
   async generations(analysisId: string) {
-    const rows = await this.database.client.backgroundOperation.findMany({
-      where: { analysisId, kind: 'GENERATION' },
-      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      include: generation,
-      take: 20,
+    const rows = await this.readGenerationSnapshot(async (tx) => {
+      const recent = await tx.backgroundOperation.findMany({
+        where: { analysisId, kind: 'GENERATION' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        include: generation,
+        take: 20,
+      });
+      if (recent.length < 20 || recent.some(({ limit, afterPly }) => limit === 0 && afterPly === 0))
+        return recent;
+      const full = await tx.backgroundOperation.findUnique({
+        where: {
+          analysisId_kind_afterPly_limit: { analysisId, kind: 'GENERATION', limit: 0, afterPly: 0 },
+        },
+        include: generation,
+      });
+      return full ? [...recent.slice(0, 19), full] : recent;
     });
     return rows.map(generationStatus);
+  }
+
+  private readGenerationSnapshot<T>(read: (tx: Prisma.TransactionClient) => Promise<T>) {
+    return this.database.client.$transaction(read, { isolationLevel: 'RepeatableRead' });
   }
 
   async retry(id: string, kind: OperationKind) {

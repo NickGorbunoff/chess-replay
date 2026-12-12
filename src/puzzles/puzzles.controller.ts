@@ -1,4 +1,5 @@
 import type { ServerResponse } from 'node:http';
+import { operationLocation } from '../background/operation-location.js';
 import {
   BadRequestException,
   Body,
@@ -89,8 +90,7 @@ export class PuzzlesController {
           this.operations.registerGeneration(analysisId, limit, afterPly),
         );
         if (result.error) throw new PuzzleError(result.error);
-        const statusUrl = `/puzzle-generations/${result.operation.id}`;
-        response.setHeader('Location', statusUrl);
+        const statusUrl = operationLocation(response, 4, 'puzzle-generations', result.operation.id);
         return { ...result.operation, statusUrl };
       })(),
     );
@@ -121,8 +121,7 @@ export class PuzzlesController {
         const result = await generationDatabase(this.operations.retry(operationId, 'GENERATION'));
         if (result === 'missing') throw new PuzzleError('generation_not_found');
         if (result === 'conflict') throw new PuzzleError('retry_not_available');
-        const statusUrl = `/puzzle-generations/${operationId}`;
-        response.setHeader('Location', statusUrl);
+        const statusUrl = operationLocation(response, 3, 'puzzle-generations', operationId);
         return { id: operationId, status: 'QUEUED', statusUrl };
       })(),
     );
@@ -130,18 +129,20 @@ export class PuzzlesController {
 
   @Get('puzzles')
   list(@Query() query: Record<string, unknown>) {
-    const { limit, cursor, gameId, username } = query;
+    const { limit, cursor, gameId, username, mode } = query;
     if (limit !== undefined && (typeof limit !== 'string' || !/^\d+$/.test(limit)))
       invalid('Invalid limit');
     const pageSize = integer(limit === undefined ? undefined : Number(limit), 'limit', 1, 100, 20);
     const player = normalizeChessComUsername(username);
     if (username !== undefined && !player) invalid('Invalid player username');
+    if (mode !== undefined && mode !== 'review') invalid('Invalid exercise mode');
     return respond(
       this.puzzles.list(
         pageSize,
         cursor === undefined ? undefined : readId(cursor, 'cursor'),
         gameId === undefined ? undefined : readId(gameId, 'gameId'),
         player,
+        mode === 'review',
       ),
     );
   }
