@@ -64,7 +64,7 @@ const attemptFields = {
 } satisfies Prisma.PuzzleAttemptSelect;
 
 function eligible(username: string) {
-  return Prisma.sql`SELECT p.id, p."initialFen", p.color, a."gameId", m."moveNumber"
+  return Prisma.sql`SELECT p.id
     FROM "Puzzle" p
     JOIN "Mistake" m ON m.id = p."mistakeId"
     JOIN "Analysis" a ON a.id = m."analysisId"
@@ -289,22 +289,46 @@ export class TrainingRepository {
     limit: number,
     cursor?: QueueCursor,
   ) {
-    const keyset = cursor
-      ? Prisma.sql`WHERE ("order", "dueAt", id) > (${cursor.order}::int, ${cursor.dueAt}::timestamptz, ${cursor.id}::uuid)`
+    const afterDue = cursor
+      ? Prisma.sql`AND (0, r."nextReviewAt", p.id) > (${cursor.order}::int, ${cursor.dueAt}::timestamptz, ${cursor.id}::uuid)`
       : Prisma.empty;
+    const afterNew = cursor
+      ? Prisma.sql`AND (1, 'epoch'::timestamptz, p.id) > (${cursor.order}::int, ${cursor.dueAt}::timestamptz, ${cursor.id}::uuid)`
+      : Prisma.empty;
+    // A full due page needs no new puzzles, including the row used to detect a next page.
+    const pageSize = limit + 1;
     const rows = await this.database.client.$queryRaw<QueueRow[]>`
-      WITH queue AS (
-        SELECT p.*, r."cycleId", coalesce(r.stage, 0) AS stage, r."nextReviewAt",
-          coalesce(h.highest, 0) AS "hintLevel",
-          CASE WHEN r.id IS NULL THEN 1 ELSE 0 END AS "order",
-          coalesce(r."nextReviewAt", 'epoch'::timestamptz) AS "dueAt"
+      WITH due AS (
+        SELECT p.id, r."cycleId", r.stage, r."nextReviewAt", 0 AS "order",
+          r."nextReviewAt" AS "dueAt"
+        FROM "PuzzleReview" r
+        JOIN (${eligible(learner.username)}) p ON p.id = r."puzzleId"
+        WHERE r."learnerId" = ${learner.id}::uuid AND r."nextReviewAt" <= ${now}::timestamptz
+          ${afterDue}
+        ORDER BY r."nextReviewAt", p.id LIMIT ${pageSize}
+      ), fresh AS (
+        SELECT p.id, NULL::uuid AS "cycleId", 0 AS stage, NULL::timestamptz AS "nextReviewAt",
+          1 AS "order", 'epoch'::timestamptz AS "dueAt"
         FROM (${eligible(learner.username)}) p
-        LEFT JOIN "PuzzleReview" r ON r."puzzleId" = p.id AND r."learnerId" = ${learner.id}::uuid
-        LEFT JOIN "PuzzleHint" h ON h."puzzleId" = p.id AND h."learnerId" = ${learner.id}::uuid
-          AND h."cycleKey" = coalesce(r."cycleId", ${initialCycleKey}::uuid)
-        WHERE r.id IS NULL OR r."nextReviewAt" <= ${now}::timestamptz
+        WHERE NOT EXISTS (
+          SELECT 1 FROM "PuzzleReview" r
+          WHERE r."puzzleId" = p.id AND r."learnerId" = ${learner.id}::uuid
+        ) AND (SELECT count(*) FROM due) < ${pageSize}
+          ${afterNew}
+        ORDER BY p.id LIMIT ${pageSize}
+      ), page AS (
+        SELECT * FROM (SELECT * FROM due UNION ALL SELECT * FROM fresh) candidates
+        ORDER BY "order", "dueAt", id LIMIT ${pageSize}
       )
-      SELECT * FROM queue ${keyset} ORDER BY "order", "dueAt", id LIMIT ${limit + 1}`;
+      SELECT page.*, p."initialFen", p.color, a."gameId", m."moveNumber",
+        coalesce(h.highest, 0) AS "hintLevel"
+      FROM page
+      JOIN "Puzzle" p ON p.id = page.id
+      JOIN "Mistake" m ON m.id = p."mistakeId"
+      JOIN "Analysis" a ON a.id = m."analysisId"
+      LEFT JOIN "PuzzleHint" h ON h."puzzleId" = page.id AND h."learnerId" = ${learner.id}::uuid
+        AND h."cycleKey" = coalesce(page."cycleId", ${initialCycleKey}::uuid)
+      ORDER BY page."order", page."dueAt", page.id`;
     return rows;
   }
 

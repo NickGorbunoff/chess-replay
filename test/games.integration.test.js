@@ -2111,7 +2111,11 @@ test('persists attempts and advances deterministically through due, scheduled an
   });
   assert.ok(laterPage.puzzles.some((p) => p.id !== white));
   assert.equal(laterPage.puzzles[0].availability, 'new');
-  assert.equal((await trainingGet('progress', profile.id)).totalAttempts, 1);
+  const dueStats = await trainingGet('progress', profile.id);
+  assert.equal(dueStats.totalAttempts, 1);
+  assert.equal(dueStats.duePuzzles, 1);
+  assert.equal(dueStats.newPuzzles, dueStats.totalPuzzles - 1);
+  assert.equal(dueStats.availablePuzzles, dueStats.totalPuzzles);
 
   const first = await trainingSubmit(profile.id, white, { cycleId: wrong.cycleId });
   assert.equal(first.nextReviewAt, '2027-01-01T23:59:00.000Z');
@@ -2121,7 +2125,11 @@ test('persists attempts and advances deterministically through due, scheduled an
   );
   const practice = await puzzlePost(`/puzzles/${white}/check`, { move: 'h5f7' });
   assert.equal(practice.correct, true);
-  assert.equal((await trainingGet('progress', profile.id)).totalAttempts, 2);
+  const scheduledStats = await trainingGet('progress', profile.id);
+  assert.equal(scheduledStats.totalAttempts, 2);
+  assert.equal(scheduledStats.duePuzzles, 0);
+  assert.equal(scheduledStats.scheduledPuzzles, 1);
+  assert.equal(scheduledStats.availablePuzzles, dueStats.newPuzzles);
   assert.ok(
     (await trainingGet('queue', profile.id, { limit: '50' })).puzzles.every((p) => p.id !== white),
   );
@@ -2145,6 +2153,10 @@ test('persists attempts and advances deterministically through due, scheduled an
   );
   const stats = await trainingGet('progress', profile.id);
   assert.equal(stats.masteredPuzzles, 1);
+  assert.equal(stats.duePuzzles, 0);
+  assert.equal(stats.scheduledPuzzles, 0);
+  assert.equal(stats.newPuzzles, dueStats.newPuzzles);
+  assert.equal(stats.availablePuzzles, stats.newPuzzles);
   assert.equal(stats.totalAttempts, 5);
   assert.equal(stats.incorrectAttempts, 1);
   assert.equal(stats.correctAttempts, 4);

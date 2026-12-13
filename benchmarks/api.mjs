@@ -1,25 +1,31 @@
 import assert from 'node:assert/strict';
 import { checked, distribution, request, uuid } from './http.mjs';
 
-const [sizeArg, mode] = process.argv.slice(2);
+const [sizeArg, mode, selection] = process.argv.slice(2);
 const size = Number(sizeArg);
 assert([1000, 10000, 50000].includes(size));
-assert([undefined, 'discover'].includes(mode));
+assert([undefined, 'discover', 'measure'].includes(mode));
 
 const learner = uuid('benchmark-learner');
-const list = '/games?username=benchplayer&limit=20';
-const first = await checked(list);
-assert(first.nextCursor);
-const events = [
-  ['games first', list],
-  ['games cursor', `${list}&cursor=${encodeURIComponent(first.nextCursor)}`],
-  ['game details', `/games/${uuid('game-5')}`],
-  ['analysis status', `/analyses/${uuid('analysis-5')}`],
-  ['generation status', `/puzzle-generations/${uuid('generation-5')}`],
+assert([undefined, 'training'].includes(selection));
+const training = [
   ['training queue', `/training/queue?learnerId=${learner}&limit=20`],
   ['training progress', `/training/progress?learnerId=${learner}`],
-  ['move validation', `/puzzles/${uuid('puzzle-5')}/check`, { move: 'h5f7' }],
 ];
+const events = [...training];
+if (selection !== 'training') {
+  const list = '/games?username=benchplayer&limit=20';
+  const first = await checked(list);
+  assert(first.nextCursor);
+  events.unshift(
+    ['games first', list],
+    ['games cursor', `${list}&cursor=${encodeURIComponent(first.nextCursor)}`],
+    ['game details', `/games/${uuid('game-5')}`],
+    ['analysis status', `/analyses/${uuid('analysis-5')}`],
+    ['generation status', `/puzzle-generations/${uuid('generation-5')}`],
+  );
+  events.push(['move validation', `/puzzles/${uuid('puzzle-5')}/check`, { move: 'h5f7' }]);
+}
 
 for (const [name, path, body] of events) {
   const response = await checked(path, body);
