@@ -237,12 +237,70 @@ Three complete runs and three cancellations per fixture completed as expected af
 | Medium  |    33 |  2193 (2138–2204) |  1404 (1391–1432) |                   316.7 |        2 | 65.1 (64.6–65.1) |
 | Long    |    96 |  9676 (9603–9795) |  8587 (8534–8710) |                   316.7 |    65–67 | 66.4 (65.7–68.5) |
 
+## Training SQL follow-up
+
+Only Training Queue and Training Progress were repeated on a fresh isolated
+Compose project. The rerun used the original seeded inventory, incremental
+scales, page size 20, and HTTP sampling procedure. The comparison uses a
+fresh baseline run on the same host rather than comparing across runs from
+different tasks.
+
+| Games | Queue HTTP p95 before → after | Progress HTTP p95 before → after |
+| ----: | ----------------------------: | --------------------------------: |
+| 1,000 | 10.42 → 12.92 ms | 6.42 → 6.21 ms |
+| 10,000 | 19.63 → 10.12 ms | 20.56 → 18.97 ms |
+| 50,000 | 183.21 → 9.54 ms | 82.04 → 74.21 ms |
+
+HTTP p95 uses 300 requests per cell with ten concurrent clients and no errors.
+At 1,000 games, Queue's HTTP p95 increased by 2.50 ms while its SQL median
+fell from 0.965 to 0.606 ms. No latency gain is claimed for Progress: its
+aggregate and plan shape were unchanged, so the HTTP variation is not an
+optimization result.
+
+| 50,000 games | SQL p50 / max before | SQL p50 / max after | Shared hits before → after | Temp blocks read / written before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Queue | 38.890 / 39.971 ms | 0.286 / 0.435 ms | 2,079 → 444 | 248 / 423 → 0 / 0 |
+| Progress | 40.259 / 44.092 ms | 44.141 / 44.666 ms | 6,060 → 6,060 | 0 / 0 → 0 / 0 |
+
+SQL timings use five warm replays of each statement. Buffer counts describe
+the last replay, with zero shared reads in all four cases.
+
+The queue now reads due reviews in date and puzzle-ID order, then considers
+new puzzles if the due group cannot fill the requested page plus its
+lookahead row. Cursor filtering applies within each group. Board and hint
+data are fetched after the page is limited, within the same SQL statement.
+The 50,000-game plan uses the existing
+`PuzzleReview_learnerId_nextReviewAt_puzzleId_idx` and skips the new branch on
+the measured first page. It replaces the original parallel scan and external
+merge sort with bounded index lookups and an in-memory sort.
+
+Progress keeps its inventory and attempt/hint aggregates. An explicit player
+prefilter caused the planner to use more per-row lookups. A covering Puzzle
+index reduced buffer hits but gave little execution-time improvement. A
+color-split aggregate ran slower with ten concurrent database clients
+(107 ms p95 versus 78–87 ms for the original query in the direct SQL probe). These
+variants were discarded and the schema has no new indexes.
+
+The first two queue pages (including cursors) and the Progress response on
+the 50,000-game fixture matched the baseline. The integration suite separately
+checks new, due, scheduled, and mastered review states, as well as eligibility,
+hints, and concurrent submissions.
+
+To run just these endpoints and capture their SQL plans, start a new isolated
+benchmark project with the Compose command in [Reproduce](#reproduce).
+Then run:
+
+```sh
+results=$(mktemp -d)
+sh benchmarks/training.sh "$results"
+```
+
 ## Optimization priorities
 
 Estimates cover an implementation, focused correctness checks and a repeat of the relevant benchmark.
 
 1. **Dashboard summary implemented.** The two counts now come from a compact profile summary; see the follow-up measurements above. The Games list now includes the latest analysis status in the page request. See the Games follow-up for browser and SQL measurements.
-2. **Reduce work in training queue and progress queries, 2–3 days.** Prototype applying player eligibility before ranking and sorting a narrower candidate set. Evaluate the inventory aggregation separately. Preserve due ordering, review visibility and hint behavior. Recheck the 50,000-game plan for temporary blocks and the 10-client p95 of 200 ms for queue and 91 ms for progress.
+2. **Training queue optimized.** Due reviews use the existing learner/date index before loading board data. The Progress alternatives did not justify changing its plan or schema. See the Training SQL follow-up for comparative measurements.
 3. **Reduce move-check overhead under the single-slot cap, 2–3 days.** Measure Python startup within the successful 355 ms median path and prototype reusing a bounded legality-check process if startup accounts for a meaningful share. Verify move outcomes, failure recovery and capacity behavior. The current path completes about 2.8 checks/s and rejects 95% of requests at five and ten concurrent clients in the benchmark.
 4. **Reduce durable registration-to-dispatch delay, 1–2 days.** Prototype a dispatch wake-up when a new operation is registered, with periodic reconciliation covering missed wake-ups. Median registration-to-enqueue time was 804 ms for analysis and 463 ms for generation. Recheck idle query rates and recovery as well as dispatch latency.
 
