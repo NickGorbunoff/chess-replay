@@ -30,7 +30,7 @@
 
 - Cover new behavior, bugs, failures, and concurrency as applicable. Use deterministic fixtures and mocked external HTTP. Preserve real PostgreSQL and Redis integration tests with isolated test resources. Automated tests must never write to the development database.
 - Use Python 3.14 in `analysis/.venv` and keep dependencies pinned by `analysis/constraints.txt`. Mark real-engine pytest cases with `integration`. Keep frontend tests independent of live HTTP.
-- Run the applicable commands in [README.md](README.md#checks). For backend changes, start with `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm test`. Run integration tests for persistence or background behavior. Report skipped or blocked checks explicitly.
+- Run the applicable commands in [testing documentation](docs/testing.md#checks). For backend changes, start with `npm run lint`, `npm run format:check`, `npm run typecheck`, and `npm test`. Run integration tests for persistence or background behavior. Report skipped or blocked checks explicitly.
 
 ## Agent workflow
 
