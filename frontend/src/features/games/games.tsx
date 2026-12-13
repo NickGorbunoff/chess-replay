@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
 import { api } from '../../api/client';
+import type { OperationStatus } from '../../api/contracts';
 import { useLoad } from '../../api/hooks';
 import { displayDate, Empty, Loading, Notice, SelectPlayer } from '../../app/ui';
 
@@ -74,7 +75,7 @@ function GamesList({ username }: { username: string }) {
                 <span className="game-side">
                   {game.whiteUsername === username ? 'White' : 'Black'}
                 </span>
-                <GameStatus id={game.id} />
+                <GameStatus status={game.latestAnalysisStatus} />
                 <a
                   href={game.sourceUrl}
                   target="_blank"
@@ -113,9 +114,7 @@ function GamesList({ username }: { username: string }) {
   );
 }
 
-function GameStatus({ id }: { id: string }) {
-  const { result } = useLoad(id, (signal) => api.analyses(id, signal));
-  const status = result.status === 'ready' ? result.data[0]?.status : undefined;
+function GameStatus({ status }: { status: OperationStatus | null }) {
   const labels = {
     COMPLETED: 'Analyzed',
     QUEUED: 'Queued',
@@ -123,13 +122,7 @@ function GameStatus({ id }: { id: string }) {
     RETRYING: 'Retrying',
     FAILED: 'Failed',
   };
-  const label = status
-    ? labels[status]
-    : result.status === 'ready'
-      ? 'Not analyzed'
-      : result.status === 'error'
-        ? 'Unavailable'
-        : 'Loading…';
+  const label = status ? labels[status] : 'Not analyzed';
   return (
     <span className={`game-status${status === 'COMPLETED' ? ' game-status--ready' : ''}`}>
       {label}

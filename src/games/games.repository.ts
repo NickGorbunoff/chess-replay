@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service.js';
+import type { OperationStatus } from '../generated/prisma/client.js';
 import { Prisma } from '../generated/prisma/client.js';
 
 export interface NewGame {
@@ -129,24 +130,34 @@ export class GamesRepository {
   }
 
   async list(limit: number, username?: string, cursor?: GameCursor) {
-    const rows = await this.database.client.game.findMany({
-      where: {
-        AND: [
-          username ? { OR: [{ whiteUsername: username }, { blackUsername: username }] } : {},
-          cursor
-            ? {
-                OR: [
-                  { endedAt: { lt: cursor.endedAt } },
-                  { endedAt: cursor.endedAt, id: { lt: cursor.id } },
-                ],
-              }
-            : {},
-        ],
-      },
-      orderBy: [{ endedAt: 'desc' }, { id: 'desc' }],
-      omit: { pgn: true },
-      take: limit + 1,
-    });
+    const player = username
+      ? Prisma.sql`AND (g."whiteUsername" = ${username} OR g."blackUsername" = ${username})`
+      : Prisma.empty;
+    const after = cursor
+      ? Prisma.sql`AND (g."endedAt", g.id) < (${cursor.endedAt}::timestamptz, ${cursor.id}::uuid)`
+      : Prisma.empty;
+    const rows = await this.database.client.$queryRaw<
+      (Omit<StoredGame, 'pgn'> & { latestAnalysisStatus: OperationStatus | null })[]
+    >`
+      SELECT page.*, coalesce(op.status::text, latest.status::text) AS "latestAnalysisStatus"
+      FROM (
+        SELECT g.id, g.provider, g."externalGameId", g."sourceUrl", g."whiteUsername",
+          g."blackUsername", g."endedAt", g."createdAt", g."updatedAt"
+        FROM "Game" g
+        WHERE true ${player} ${after}
+        ORDER BY g."endedAt" DESC, g.id DESC
+        LIMIT ${limit + 1}
+      ) page
+      LEFT JOIN LATERAL (
+        SELECT a.id, a.status
+        FROM "Analysis" a
+        WHERE a."gameId" = page.id
+        ORDER BY a."createdAt" DESC, a.id DESC
+        LIMIT 1
+      ) latest ON true
+      LEFT JOIN "BackgroundOperation" op ON op."analysisId" = latest.id
+        AND op.kind = 'ANALYSIS' AND op."afterPly" = 0 AND op."limit" = 0
+      ORDER BY page."endedAt" DESC, page.id DESC`;
     const games = rows.slice(0, limit);
     return { games, next: rows.length > limit ? games.at(-1) : undefined };
   }

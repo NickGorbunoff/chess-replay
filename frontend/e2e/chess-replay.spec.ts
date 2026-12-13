@@ -47,7 +47,9 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
       });
     }
     if (pathname === '/api/games')
-      return route.fulfill({ json: { games: [game], nextCursor: null } });
+      return route.fulfill({
+        json: { games: [{ ...game, latestAnalysisStatus: null }], nextCursor: null },
+      });
     if (pathname === `/api/games/${gameId}`) return route.fulfill({ json: { ...game, pgn } });
     if (pathname.endsWith('/analyses')) return route.fulfill({ json: analyzed ? [analysis] : [] });
     if (pathname.endsWith('/analyze')) {

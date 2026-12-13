@@ -650,6 +650,32 @@ test('lists metadata without PGN, filters both colors, and paginates tied end ti
     whiteUsername: username,
     endedAt: new Date(entry.endedAt.getTime() - 1_000),
   });
+  const at = entry.endedAt;
+  const lowerId = '00000000-0000-4000-8000-000000000311';
+  const higherId = '00000000-0000-4000-8000-000000000312';
+  const analysisFields = {
+    status: 'COMPLETED',
+    contractVersion: 2,
+    settings: {},
+    startedAt: at,
+    completedAt: at,
+    leaseUntil: at,
+  };
+  await client.analysis.createMany({
+    data: [
+      { id: lowerId, gameId: white.id, scope: 'WHITE', fingerprint: 'tied', createdAt: at },
+      { id: higherId, gameId: white.id, scope: 'BLACK', fingerprint: 'tied', createdAt: at },
+      { gameId: white.id, scope: 'BOTH', fingerprint: 'older', createdAt: older.endedAt },
+      { gameId: black.id, scope: 'BOTH', fingerprint: 'legacy', createdAt: at },
+    ].map((analysis) => ({ ...analysisFields, ...analysis, attemptId: randomUUID() })),
+  });
+  await client.backgroundOperation.createMany({
+    data: [
+      { kind: 'ANALYSIS', status: 'RETRYING', dispatchAt: new Date('2099-01-01Z') },
+      { kind: 'GENERATION', status: 'COMPLETED', completedAt: at },
+    ].map((op) => ({ analysisId: higherId, revision: 'test', ...op })),
+  });
+
   const expected = [[white.id, black.id].sort().reverse(), [older.id]].flat();
   const first = await request('/games?limit=1&username=%20PAGE_PLAYER%20');
   assert.equal(first.games[0].id, expected[0]);
@@ -663,6 +689,18 @@ test('lists metadata without PGN, filters both colors, and paginates tied end ti
   );
   assert.equal(second.nextCursor, null);
   assert.ok(second.games.every((game) => !('pgn' in game)));
+
+  const statuses = new Map([
+    [white.id, 'RETRYING'],
+    [black.id, 'COMPLETED'],
+    [older.id, null],
+  ]);
+  for (const row of [...first.games, ...second.games]) {
+    assert.equal(row.latestAnalysisStatus, statuses.get(row.id));
+  }
+  const history = await request(`/games/${white.id}/analyses`);
+  assert.equal(history[0].id, higherId);
+  assert.equal(history[0].status, statuses.get(white.id));
 
   const unfiltered = await request('/games?limit=100');
   assert.ok(expected.every((id) => unfiltered.games.some((game) => game.id === id)));

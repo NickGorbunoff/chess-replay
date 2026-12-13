@@ -7,9 +7,9 @@ const { Client } = createRequire('/app/package.json')('pg');
 const expected = {
   api: {
     'games first': (sql) =>
-      sql.includes('ORDER BY "public"."Game"."endedAt"') && !sql.includes('"endedAt" <'),
+      sql.includes('ORDER BY g."endedAt" DESC') && !sql.includes('(g."endedAt", g.id) <'),
     'games cursor': (sql) =>
-      sql.includes('ORDER BY "public"."Game"."endedAt"') && sql.includes('"endedAt" <'),
+      sql.includes('ORDER BY g."endedAt" DESC') && sql.includes('(g."endedAt", g.id) <'),
     'training queue': (sql) => sql.includes('WITH queue AS'),
     'training progress': (sql) => sql.includes('WITH inventory AS'),
     'generation status': (sql) =>
@@ -26,6 +26,8 @@ const expected = {
 };
 const component = process.argv[2];
 assert(Object.hasOwn(expected, component));
+const selection = process.argv[3];
+assert(selection === undefined || (component === 'api' && selection === 'games'));
 const statements = readFileSync('/tmp/benchmark-sql.jsonl', 'utf8')
   .trim()
   .split('\n')
@@ -37,6 +39,7 @@ const database = new Client({
 await database.connect();
 try {
   for (const [name, matches] of Object.entries(expected[component])) {
+    if (selection === 'games' && !name.startsWith('games ')) continue;
     const matched = statements.filter(({ sql }) => matches(sql));
     assert.equal(
       matched.length,

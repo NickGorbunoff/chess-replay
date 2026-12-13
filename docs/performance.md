@@ -168,6 +168,54 @@ sh benchmarks/compose.sh down --volumes
 The last command removes only this uniquely named benchmark project's volumes.
 Do not use it with a project containing data you need to keep.
 
+## Games optimization follow-up
+
+The same 50,000-game fixture and selected profile were used for the production
+Games page with 12 rows, one warm-up, and three fresh-context Chromium 159
+visits. All visits completed without errors.
+
+| Metric | Baseline | Follow-up |
+| --- | ---: | ---: |
+| API requests | 13 | 1 |
+| API response body bytes | 9,157 | 4,477 |
+| API transferred bytes (including browser-reported headers) | 13,057 | 4,777 |
+| Ready time p50 / maximum | 193 / 203 ms | 156 / 216 ms |
+
+The only API request is `GET /games`. It issues one SQL statement for the
+page. PostgreSQL applies the player filter, cursor, sort, and limit before
+joining the latest analysis and its operation. The plan reads one analysis
+per selected row through a backward scan of `Analysis_gameId_createdAt_id_idx`
+and uses the existing operation uniqueness index. These are index probes
+within the statement. No new indexes were added.
+
+The baseline SQL timings below cover the list query alone. The follow-up
+includes analysis status in that statement. Both sets use `limit=20`,
+one warm-up, and five timed `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` replays.
+
+| Statement | Baseline p50 / maximum | Follow-up p50 / maximum |
+| --- | ---: | ---: |
+| Games first page | 5.703 / 6.854 ms | 5.876 / 6.480 ms |
+| Games second page | 6.163 / 6.755 ms | 5.726 / 6.584 ms |
+
+At the UI's `limit=12`, the first and second pages took 5.969 / 6.298 ms and
+5.623 / 6.361 ms respectively (p50 / maximum). The last replays at both
+limits had zero shared reads and used no temporary blocks. The game filter
+still scans the Game table and uses a top-N sort. Three browser samples give
+a limited estimate of readiness under variable host load.
+
+To repeat the Games browser scenario, use the same isolated setup and
+50,000-game seed as in the Dashboard follow-up and pass `games` as the page:
+
+```sh
+port=$(sh benchmarks/compose.sh port frontend 8080)
+node benchmarks/browser.mjs "http://$port" 50000 games
+```
+
+For SQL timings, enable capture in the API container using the same marker
+as `benchmarks/lightweight.sh`, request the first and second Games pages,
+then run `node /benchmark/plans.mjs api games` in the API container with
+`NODE_OPTIONS` unset.
+
 ## Background analysis and exercise generation
 
 Times are in ms as p50/max from nine operations per kind. Nearest-rank p95 and p99 both equal the maximum. All operations completed on the first attempt. Generation created nine solve exercises from nine candidates, one exercise per operation.
@@ -193,7 +241,7 @@ Three complete runs and three cancellations per fixture completed as expected af
 
 Estimates cover an implementation, focused correctness checks and a repeat of the relevant benchmark.
 
-1. **Dashboard summary implemented.** The two counts now come from a compact profile summary; see the follow-up measurements above. Include the latest analysis status in the Games list response or add a batch lookup as a follow-up, estimated at another 0.5–1 day. Games issued 12 separate history requests for 12 status labels.
+1. **Dashboard summary implemented.** The two counts now come from a compact profile summary; see the follow-up measurements above. The Games list now includes the latest analysis status in the page request. See the Games follow-up for browser and SQL measurements.
 2. **Reduce work in training queue and progress queries, 2–3 days.** Prototype applying player eligibility before ranking and sorting a narrower candidate set. Evaluate the inventory aggregation separately. Preserve due ordering, review visibility and hint behavior. Recheck the 50,000-game plan for temporary blocks and the 10-client p95 of 200 ms for queue and 91 ms for progress.
 3. **Reduce move-check overhead under the single-slot cap, 2–3 days.** Measure Python startup within the successful 355 ms median path and prototype reusing a bounded legality-check process if startup accounts for a meaningful share. Verify move outcomes, failure recovery and capacity behavior. The current path completes about 2.8 checks/s and rejects 95% of requests at five and ten concurrent clients in the benchmark.
 4. **Reduce durable registration-to-dispatch delay, 1–2 days.** Prototype a dispatch wake-up when a new operation is registered, with periodic reconciliation covering missed wake-ups. Median registration-to-enqueue time was 804 ms for analysis and 463 ms for generation. Recheck idle query rates and recovery as well as dispatch latency.

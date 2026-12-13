@@ -8,6 +8,8 @@ const color = z.enum(['WHITE', 'BLACK']);
 const cursor = z.string().min(1).nullable();
 const uci = z.string().regex(/^[a-h][1-8][a-h][1-8][qrbn]?$/);
 
+const operationStatus = z.enum(['QUEUED', 'RUNNING', 'RETRYING', 'FAILED', 'COMPLETED']);
+
 const game = z.object({
   id,
   provider: z.string(),
@@ -17,7 +19,10 @@ const game = z.object({
   endedAt: date,
 });
 export const gameDetails = game.extend({ pgn: z.string().min(1) });
-export const gamePage = z.object({ games: z.array(game), nextCursor: cursor });
+export const gamePage = z.object({
+  games: z.array(game.extend({ latestAnalysisStatus: operationStatus.nullable() })),
+  nextCursor: cursor,
+});
 export const dashboardSummary = z.object({ games: count, puzzles: count });
 export const imported = z.object({
   username: z.string(),
@@ -28,7 +33,6 @@ export const imported = z.object({
   scanStatus: z.enum(['complete', 'archive_limit_reached', 'deadline_reached']),
 });
 
-const operationStatus = z.enum(['QUEUED', 'RUNNING', 'RETRYING', 'FAILED', 'COMPLETED']);
 export type OperationStatus = z.infer<typeof operationStatus>;
 
 export const analysisSummary = z.object({

@@ -11,14 +11,18 @@ assert.equal(origin.hostname, '127.0.0.1');
 const size = Number(process.argv[3]);
 assert([1000, 10000, 50000].includes(size));
 const selected = size / 5;
-const dashboardOnly = process.argv[4] === 'dashboard';
+const selection = process.argv[4];
+assert([undefined, 'dashboard', 'games'].includes(selection));
 
 const browser = await chromium.launch();
 try {
   console.log(
     JSON.stringify({ chromium: browser.version(), node: process.version, size, selected }),
   );
-  const pages = dashboardOnly ? [['Dashboard', '/']] : [['Dashboard', '/'], ['Games', '/games']];
+  const pages = [
+    ['Dashboard', '/'],
+    ['Games', '/games'],
+  ].filter(([name]) => !selection || name.toLowerCase() === selection);
   for (const [name, path] of pages) {
     const samples = [];
     for (let run = 0; run < 4; run++) {
@@ -82,7 +86,7 @@ try {
           }
           return { ...totals, paths };
         });
-        const expected = name === 'Dashboard' ? 3 : 13;
+        const expected = name === 'Dashboard' ? 3 : 1;
         assert.equal(metrics.api.requests, expected);
         if (run > 0) samples.push({ readyMs, ...metrics });
       } finally {
