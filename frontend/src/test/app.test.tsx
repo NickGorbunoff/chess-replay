@@ -73,7 +73,7 @@ describe('Dashboard and games', () => {
         if (url.pathname.endsWith('/analyses')) return [];
         expect(url.pathname).toBe('/api/games');
         expect(url.searchParams.get('username')).toBe('hikaru');
-        return { games: [game], nextCursor: null };
+        return { games: [{ ...game, latestAnalysisStatus: null }], nextCursor: null };
       },
       '',
     );
@@ -319,17 +319,23 @@ describe('Dashboard and games', () => {
 
   it('follows opaque game cursors, shows analysis status, and never fetches PGN on the list', async () => {
     const { user, fetcher } = start('/games', (url) => {
-      if (url.pathname.endsWith('/analyses')) return [analysis];
       expect(url.pathname).toBe('/api/games');
       expect(url.searchParams.get('username')).toBe('hikaru');
       return url.searchParams.get('cursor') === 'opaque-key'
         ? {
             games: [
-              { ...game, id: otherGameId, whiteUsername: 'another', blackUsername: 'hikaru' },
+              {
+                ...game,
+                id: otherGameId,
+                whiteUsername: 'another',
+                blackUsername: 'hikaru',
+                latestAnalysisStatus: 'RETRYING',
+              },
+              { ...game, latestAnalysisStatus: null },
             ],
             nextCursor: null,
           }
-        : { games: [game], nextCursor: 'opaque-key' };
+        : { games: [{ ...game, latestAnalysisStatus: 'COMPLETED' }], nextCursor: 'opaque-key' };
     });
     expect(
       await screen.findByRole('link', { name: 'Open game: hikaru vs opponent' }),
@@ -338,11 +344,17 @@ describe('Dashboard and games', () => {
     await user.click(screen.getByRole('button', { name: 'Next page' }));
     expect(await screen.findByRole('link', { name: 'Open game: another vs hikaru' })).toBeVisible();
     expect(screen.getByText('Black')).toBeVisible();
+    expect(screen.getByText('Retrying')).toBeVisible();
+    expect(screen.getByText('Not analyzed')).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Previous page' }));
     expect(
       await screen.findByRole('link', { name: 'Open game: hikaru vs opponent' }),
     ).toBeVisible();
-    expect(fetcher.mock.calls.every(([path]) => !path.endsWith(gameId))).toBe(true);
+    expect(fetcher.mock.calls.map(([path]) => new URL(path, 'http://localhost').pathname)).toEqual([
+      '/api/games',
+      '/api/games',
+      '/api/games',
+    ]);
   });
 
   it(

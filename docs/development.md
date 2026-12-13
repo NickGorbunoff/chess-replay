@@ -125,9 +125,9 @@ proxy. The development stack has no authentication and is intended for local use
    to Dashboard to confirm that the puzzle is upcoming and the attempt counts are
    updated. **Free practice** also lets you try scheduled and mastered exercises.
 
-Game totals on Dashboard traverse the existing cursor APIs. The Games
-list requests analysis history per visible game because game metadata has no analysis
-status field. Analysis and generation show a busy state and support manual history
+The Games list includes the latest analysis status with each game. Game review
+loads analysis history for the selected game. Analysis and generation show a
+busy state and support manual history
 refresh; runs can fail or time out, and the number of usable puzzles depends on the
 game and search settings. Chromium tablet emulation covers touch and layout. Physical
 iPad Safari remains a separate verification step.

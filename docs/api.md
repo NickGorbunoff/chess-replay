@@ -45,7 +45,12 @@ Upstream requests finish before database writes start. Games are written one at 
 
 ### List and details
 
-- `GET /games?username=hikaru&limit=20` returns `{"games":[...],"nextCursor":null}`. Each item has `id`, `provider`, `externalGameId`, `sourceUrl`, `whiteUsername`, `blackUsername`, `endedAt`, `createdAt`, and `updatedAt`. Times are ISO 8601 strings. The optional username matches either color. The default page size is 20, and the maximum is 100.
+- `GET /games?username=hikaru&limit=20` returns `{"games":[...],"nextCursor":null}`. Each item has `id`, `provider`, `externalGameId`, `sourceUrl`, `whiteUsername`, `blackUsername`, `endedAt`, `createdAt`, and `updatedAt`, plus `latestAnalysisStatus`. Times are ISO 8601 strings. The optional username matches either color. The default page size is 20, and the maximum is 100.
+- `latestAnalysisStatus` is null for games without analysis. Otherwise it is
+  `QUEUED`, `RUNNING`, `RETRYING`, `COMPLETED`, or `FAILED`. The latest analysis
+  is selected across all scopes by `createdAt DESC, id DESC`, as in the
+  analysis history endpoint. Its analysis operation supplies the status when
+  present. Legacy analyses use the status on the analysis record.
 - Sort order is `endedAt DESC, id DESC`. Pass `nextCursor` as `cursor` on the next request, keeping the same username filter. A null cursor means the end of the list. Pages reflect the database at the time of each request. Games inserted ahead of the cursor are visible when paging restarts.
 - `GET /games/:id` returns the same fields plus the original `pgn`. The ID must be a UUID. An unknown UUID returns 404.
 
