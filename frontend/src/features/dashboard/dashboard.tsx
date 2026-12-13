@@ -12,36 +12,11 @@ import { TrainingProgressCard } from '../training/progress';
 
 type ImportResult = ReturnType<typeof imported.parse>;
 
-async function countAll<T>(
-  page: (cursor?: string) => Promise<{ items: T[]; nextCursor: string | null }>,
-) {
-  let total = 0;
-  let cursor: string | undefined;
-  const seen = new Set<string>();
-  do {
-    const data = await page(cursor);
-    total += data.items.length;
-    cursor = data.nextCursor ?? undefined;
-    if (cursor && seen.has(cursor)) throw new Error('Pagination cursor repeated');
-    if (cursor) seen.add(cursor);
-  } while (cursor);
-  return total;
-}
-
 function Counts({ username, revision }: { username: string; revision: number }) {
   const { result, reload } = useLoad(`${username}:${revision}`, (signal) =>
-    Promise.all([
-      countAll(async (cursor) => {
-        const page = await api.games(username, 100, signal, cursor);
-        return { items: page.games, nextCursor: page.nextCursor };
-      }),
-      countAll(async (cursor) => {
-        const page = await api.puzzles(username, 100, signal, cursor);
-        return { items: page.puzzles, nextCursor: page.nextCursor };
-      }),
-    ]),
+    api.dashboardSummary(username, signal),
   );
-  const [games, puzzles] = result.status === 'ready' ? result.data : [];
+  const { games, puzzles } = result.status === 'ready' ? result.data : {};
   return (
     <>
       <div className="stat-grid" aria-live="polite">

@@ -31,6 +31,8 @@ test('imports, replays, generates and solves a puzzle across desktop and touch l
     const url = new URL(route.request().url());
     const pathname = '/api' + url.pathname.slice(testApiPrefix.length);
     const body = route.request().postDataJSON();
+    if (pathname === '/api/dashboard/summary')
+      return route.fulfill({ json: { games: 1, puzzles: 2 } });
     if (pathname === '/api/games/import') {
       expect(body).toEqual({ username: 'hikaru', limit: 20 });
       return route.fulfill({

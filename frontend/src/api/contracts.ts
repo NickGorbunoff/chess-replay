@@ -18,6 +18,7 @@ const game = z.object({
 });
 export const gameDetails = game.extend({ pgn: z.string().min(1) });
 export const gamePage = z.object({ games: z.array(game), nextCursor: cursor });
+export const dashboardSummary = z.object({ games: count, puzzles: count });
 export const imported = z.object({
   username: z.string(),
   selectedCount: count,

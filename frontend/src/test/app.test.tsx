@@ -98,9 +98,8 @@ describe('Dashboard and games', () => {
         if (url.pathname === '/api/learners') return trainingLearner;
         if (url.pathname === '/api/training/progress') return trainingStats;
         expect(url.searchParams.get('username')).toBe('hikaru');
-        return url.pathname === '/api/games'
-          ? { games: [game], nextCursor: null }
-          : { puzzles: [puzzle], nextCursor: null };
+        expect(url.pathname).toBe('/api/dashboard/summary');
+        return { games: 1, puzzles: 1 };
       },
       '',
     );
@@ -116,9 +115,77 @@ describe('Dashboard and games', () => {
       scanStatus: 'complete',
     });
     expect(await screen.findByText('1 imported · 1 already stored')).toBeVisible();
-    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(5));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(4));
     expect(localStorage.getItem('chessreplay.player')).toBe('hikaru');
     expect(screen.getByRole('link', { name: /1 ready puzzles/ })).toBeVisible();
+  });
+
+  it('refreshes the selected player summary after import', async () => {
+    let summaryRequests = 0;
+    const { user } = start('/', (url) => {
+      if (url.pathname === '/api/dashboard/summary') {
+        summaryRequests++;
+        return { games: summaryRequests, puzzles: 2 };
+      }
+      if (url.pathname === '/api/learners') return trainingLearner;
+      if (url.pathname === '/api/training/progress') return trainingStats;
+      if (url.pathname === '/api/games/import')
+        return {
+          username: 'hikaru',
+          selectedCount: 1,
+          importedCount: 1,
+          existingCount: 0,
+          gameIds: [gameId],
+          scanStatus: 'complete',
+        };
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    });
+    await screen.findByRole('link', { name: 'View games, 1 stored' });
+    await user.click(screen.getByRole('button', { name: 'Import games' }));
+    expect(await screen.findByRole('link', { name: 'View games, 2 stored' })).toBeVisible();
+    expect(summaryRequests).toBe(2);
+  });
+
+  it('retries a failed summary without requesting paginated collections', async () => {
+    let attempts = 0;
+    const { user, fetcher } = start('/', (url) => {
+      if (url.pathname === '/api/learners') return trainingLearner;
+      if (url.pathname === '/api/training/progress') return trainingStats;
+      expect(url.pathname).toBe('/api/dashboard/summary');
+      attempts++;
+      return attempts === 1
+        ? Response.json({ code: 'database_error', message: 'Summary unavailable' }, { status: 503 })
+        : { games: 4, puzzles: 2 };
+    });
+    expect(await screen.findByText('Summary unavailable')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Retry counts' }));
+    expect(await screen.findByRole('link', { name: 'View games, 4 stored' })).toBeVisible();
+    expect(fetcher.mock.calls.some(([url]) => url.includes('/api/games?'))).toBe(false);
+    expect(fetcher.mock.calls.some(([url]) => url.includes('/api/puzzles?'))).toBe(false);
+  });
+
+  it('aborts an unfinished summary when leaving the dashboard', async () => {
+    const pending = deferred<object>();
+    let requestSignal: AbortSignal | undefined;
+    const { user } = start('/', (url, init) => {
+      if (url.pathname === '/api/dashboard/summary') {
+        requestSignal = init?.signal ?? undefined;
+        return pending.promise;
+      }
+      if (url.pathname === '/api/learners') return trainingLearner;
+      if (url.pathname === '/api/training/progress') return trainingStats;
+      if (url.pathname.endsWith('/analyses')) return [];
+      return { games: [], nextCursor: null };
+    });
+    await waitFor(() => expect(requestSignal).toBeDefined());
+    await user.click(
+      within(screen.getByRole('navigation', { name: 'Main navigation' })).getByRole('link', {
+        name: 'Games',
+      }),
+    );
+    expect(requestSignal?.aborted).toBe(true);
+    pending.resolve({ games: 99, puzzles: 99 });
+    expect(await screen.findByRole('heading', { name: 'No stored games' })).toBeVisible();
   });
 
   it('shows username validation and a useful import API error', async () => {

@@ -14,6 +14,7 @@ import { AnalyzerError, readSettings } from '../dist/analysis/analysis-contract.
 import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import { BackgroundWorker } from '../dist/background/background-worker.js';
+import { DashboardRepository } from '../dist/dashboard/dashboard.repository.js';
 import { WorkerModule } from '../dist/background/worker.module.js';
 import { OperationsRepository } from '../dist/background/operations.repository.js';
 import { ResultsRepository } from '../dist/background/results.repository.js';
@@ -1758,6 +1759,47 @@ test('preserves partial generation progress on a database failure and retries sa
   assert.equal(retried.createdCount, 2);
   assert.equal(retried.existingCount, 0);
   assert.equal(retried.attempts, 1);
+});
+
+test('dashboard summary matches paginated game and exercise visibility for different players', async (t) => {
+  const { analysis } = await puzzleAnalysis(t, 'dashboard-summary', [
+    assessment(candidate()),
+    assessment(whitePuzzleCandidate, []),
+  ]);
+  await generatePuzzles(analysis.id);
+  async function countPages(path, key) {
+    let cursor;
+    let count = 0;
+    do {
+      const page = await request(path + (cursor ? `&cursor=${cursor}` : ''));
+      count += page[key].length;
+      cursor = page.nextCursor;
+    } while (cursor);
+    return count;
+  }
+  for (const username of ['MAPLE_KNIGHT', 'river_bishop', 'nobody_dashboard']) {
+    const encoded = encodeURIComponent(username);
+    const summary = await request(`/dashboard/summary?username=${encoded}`);
+    assert.deepEqual(summary, {
+      games: await countPages(`/games?username=${encoded}&limit=1`, 'games'),
+      puzzles: await countPages(`/puzzles?username=${encoded}&limit=1`, 'puzzles'),
+    });
+    if (username === 'nobody_dashboard') assert.deepEqual(summary, { games: 0, puzzles: 0 });
+  }
+  assert.equal(
+    (await request('/dashboard/summary?username=!', { status: 400 })).code,
+    'invalid_input',
+  );
+  assert.equal((await request('/dashboard/summary', { status: 400 })).code, 'invalid_input');
+});
+
+test('dashboard summary returns a sanitized database failure', async (t) => {
+  const dashboard = app.get(DashboardRepository);
+  t.mock.method(dashboard, 'summary', async () => {
+    throw new Error('private database details');
+  });
+  const result = await request('/dashboard/summary?username=hikaru', { status: 503 });
+  assert.deepEqual(result, { code: 'database_error', message: 'Could not read dashboard summary' });
 });
 
 test('lists and filters exercise modes by game and the player to move without leaking solutions', async (t) => {
