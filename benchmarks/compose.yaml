@@ -1,0 +1,13 @@
+services:
+  api:
+    environment:
+      NODE_OPTIONS: --import=/benchmark/instrument.mjs
+    volumes:
+      - ./benchmarks:/benchmark:ro
+      - ./analysis/tests/fixtures:/benchmark-fixtures:ro
+  worker:
+    environment:
+      NODE_OPTIONS: --import=/benchmark/instrument.mjs
+    volumes:
+      - ./benchmarks:/benchmark:ro
+      - ./analysis/tests/fixtures:/benchmark-fixtures:ro

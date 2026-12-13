@@ -2,6 +2,20 @@
 
 The API is available at `/api` through the Docker frontend, or directly on port 3000 in host development. Examples below use the host API. See [development](development.md) for startup.
 
+## Dashboard summary
+
+`GET /dashboard/summary?username=Hikaru` returns `{"games":10,"puzzles":5}`.
+The username is required, trimmed, lowercased, and validated using the same
+rules as game imports. Invalid input returns 400 `invalid_input`; database
+failures return a sanitized 503 `database_error`.
+
+`games` counts stored games where the player is White or Black. `puzzles`
+counts the current exercise fingerprint in READY or REVIEW state where the
+player is the side to move, matching `GET /puzzles` without a mode filter.
+Both counts come from one PostgreSQL statement and share its snapshot. The
+separate learner and training progress endpoints retain their existing context
+and behavior; those responses can reflect a later database snapshot.
+
 ## Games REST API
 
 ### Import

@@ -87,6 +87,7 @@ supports direct API move verification. See the [detailed architecture](docs/arch
 - [Training, hints, and explanations](docs/training.md)
 - [Background jobs and recovery](docs/background-processing.md)
 - [Testing and CI](docs/testing.md)
+- [Local performance baseline](docs/performance.md)
 - [Security and distribution](docs/security.md)
 
 ## Running checks

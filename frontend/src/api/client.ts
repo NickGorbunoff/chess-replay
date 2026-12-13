@@ -75,6 +75,12 @@ function trainingPage(path: string, learnerId: string, cursor?: string) {
 }
 
 export const api = {
+  dashboardSummary: (username: string, signal: AbortSignal) =>
+    request(
+      `/dashboard/summary?${new URLSearchParams({ username })}`,
+      contract.dashboardSummary,
+      signal,
+    ),
   learner: (browserId: string, username: string, signal: AbortSignal) =>
     request('/learners', contract.learner, signal, { browserId, username }),
   trainingQueue: (learnerId: string, signal: AbortSignal, cursor?: string) =>
