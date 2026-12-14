@@ -21,7 +21,7 @@ x-app: &app
 
 services:
   redis:
-    image: redis:8.10.3-alpine
+    image: redis:8.12.2-alpine
     command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction']
     restart: unless-stopped
     volumes:
@@ -32,7 +32,7 @@ services:
       timeout: 3s
       retries: 15
   redis-test:
-    image: redis:8.10.3-alpine
+    image: redis:8.12.2-alpine
     profiles: [test]
     command: ['redis-server', '--save', '', '--maxmemory-policy', 'noeviction']
     ports:
