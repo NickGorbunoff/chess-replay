@@ -43,7 +43,7 @@ services:
       timeout: 3s
       retries: 15
   postgres:
-    image: postgres:18
+    image: postgres:19
     environment:
       POSTGRES_USER: chessreplay
       POSTGRES_PASSWORD: ${CONTAINER_POSTGRES_PASSWORD:-chessreplay}
@@ -137,7 +137,7 @@ services:
       retries: 12
 
   postgres-test:
-    image: postgres:18
+    image: postgres:19
     profiles: [test]
     environment:
       POSTGRES_USER: chessreplay_test
