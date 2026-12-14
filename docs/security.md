@@ -36,35 +36,23 @@ Redis images were not rescanned for this change.
 
 The npm override pins `cross-spawn` to 7.1.1. Python development dependencies and constraints pin pytest to 9.0.3. The frontend image runs Nginx as UID 101; the smoke test verifies its writable directories and runtime identity. These are recorded remediation outcomes, not a claim that all dependencies are vulnerability-free.
 
-## Dependency updates
+## Advisory dependency checks
 
-[Dependabot](../.github/dependabot.yml) checks weekly for version updates and
-allows up to three open version-update PRs per entry. The entries cover the
-two npm manifests and lockfiles, pip in `analysis/`, both Dockerfiles,
-registry images in the root Compose configuration, and GitHub Actions
-references in `.github/workflows/`. npm and pip group minor and patch
-updates within each entry. Major updates, Docker image updates, and action
-updates get individual PRs. Review and merge dependency PRs manually.
-The version-update limit does not govern security updates.
-See the [Dependabot options reference](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference).
+Dependabot version-update PRs are disabled for all configured ecosystems.
+Security alerts and security updates remain subject to GitHub repository settings.
+The optional `Dependency Check` workflow runs on pull requests and manual dispatch
+with read-only permissions. It reports available versions as warnings and writes
+an advisory summary. It is not a required check.
 
-The pip entry uses the standard project metadata in `analysis/pyproject.toml`.
-Dependabot's [Python file discovery](https://github.com/dependabot/dependabot-core/blob/main/python/lib/dependabot/python/shared_file_fetcher.rb)
-also recognizes `constraints.txt` as a requirements-style file because it
-contains plain package pins. That discovery does not model the project's
-installation command, which passes the file through `-c`. When a direct
-dependency appears in both files, review both pins in the same PR and let CI
-verify the constrained install. Transitive pins in the constraints file also
-need compatibility review.
-
-Compose tracks published image tags such as PostgreSQL and Redis. The local
-app image is built by Compose. The development and benchmark overlays reuse
-the root images and contain no independent image pins. Review Node and
-Python Docker tag changes against their runtime versions in CI. Review
-changes to Compose service images against the matching CI service tags.
-Stockfish release URLs and checksums, operating system packages installed
-inside Dockerfiles, and runtime version inputs in Actions are maintained
-separately from dependency version PRs.
+The checker compares direct npm dependencies from both lockfiles, Python pins
+from the analyzer project and constraints, Dockerfile base images, root Compose
+images, and Actions in the CI workflow. It queries public npm, PyPI, Docker Hub,
+and GitHub APIs. Docker comparisons inspect the first 100 recently updated tags
+and preserve the current variant suffix. GitHub Actions comparisons rely on
+published releases. Registry errors are reported separately for later retry.
+Transitive npm packages, operating-system packages, Stockfish downloads, and
+non-Hub registries are outside the check. Review runtime compatibility and
+Python constraints together before upgrading.
 
 ## Required CI checks for GitHub Rulesets
 
