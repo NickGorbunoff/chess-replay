@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "chessreplay-analysis"
 version = "0.1.0"
+license = "GPL-3.0-only"
 requires-python = ">=3.14,<3.15"
 dependencies = ["python-chess==1.999", "chess==1.11.2"]
 

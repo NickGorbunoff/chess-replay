@@ -96,6 +96,15 @@ Use the [testing guide](docs/testing.md) for backend, frontend, Python,
 integration, and browser checks. Tests use isolated PostgreSQL and Redis
 resources; they do not target the development database.
 
+## License and acknowledgements
+
+ChessReplay is a non-commercial portfolio and learning project, licensed under
+[GNU GPL v3 only](LICENSE). GPLv3 permits commercial reuse under its terms.
+Third-party components and chess piece artwork have their own licenses and
+attributions, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+ChessReplay is an independent project and is not affiliated with or endorsed by Chess.com.
+
 ## Known limitations
 
 The default deployment is intended for localhost. Authentication and
