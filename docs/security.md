@@ -17,7 +17,21 @@ corresponding source for the shipped GPL-covered components, including
 applicable build inputs and Stockfish network files, and that notices are
 available with the images. Use a distribution method permitted by
 [GPLv3 section 6](https://www.gnu.org/licenses/gpl-3.0.html#section6). These source
-references identify the shipped versions. The full license review is a separate task.
+references identify the shipped versions. Binary or image distribution is not
+currently planned. When conveying binaries, provide the GPL license and notices
+and satisfy GPLv3 section 6 by providing the complete corresponding source by a
+permitted method. Account for build and installation scripts, exact source and
+network files used by Stockfish, python-chess, and any modifications. Preserve
+applicable third-party license texts, copyright notices, and artwork attribution
+in the materials accompanying the distribution. If distributing a User Product,
+review GPLv3 section 6 installation-information requirements. The current image
+contains Stockfish notices, but does not itself contain all corresponding source
+or this project's third-party notices. Review the assembled image and choose a
+compliant distribution method before conveying it. If distributing Redis,
+select and comply with one of its applicable alternative licenses. PostgreSQL,
+Nginx, Node, Python, Debian, and Alpine components also carry their own notice
+requirements. See
+[third-party notices](../THIRD_PARTY_NOTICES.md).
 
 The frontend runs as the `nginx` user (UID 101), with writable `/tmp` for its
 PID and `/var/cache/nginx` for request buffering. The Compose smoke test checks
