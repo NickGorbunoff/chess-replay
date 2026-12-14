@@ -20,7 +20,7 @@ COPY src ./src
 RUN npm run build \
     && npm prune --omit=dev --omit=optional
 
-FROM python:3.14.11-slim-trixie AS python-base
+FROM python:3.15.2-slim-trixie AS python-base
 
 FROM python-base AS analyzer-build
 WORKDIR /build
