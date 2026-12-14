@@ -56,8 +56,8 @@ Python constraints together before upgrading.
 
 ## Required CI checks for GitHub Rulesets
 
-For the ruleset targeting `main`, require the following check names from the
-GitHub Actions integration. These are job check names from the
+The active `main-quality-gate` ruleset requires the following check names from
+the GitHub Actions integration. These are job check names from the
 [CI workflow](../.github/workflows/ci.yml).
 
 | Required check | Coverage |
@@ -66,3 +66,28 @@ GitHub Actions integration. These are job check names from the
 | `frontend` | Frontend lint, formatting, typecheck, tests, production build and Playwright |
 | `Docker (amd64)` | Compose build and smoke test on AMD64 |
 | `Docker (arm64)` | Compose build and smoke test on ARM64 |
+
+## Repository protection and security checks
+
+As verified on 14 December 2026, two active repository rulesets target the
+`main` default branch. The `main-owner-only` update rule permits its configured
+repository role to bypass through a pull request. The `main-quality-gate`
+ruleset requires a pull request, resolved review threads, an up-to-date branch,
+and the four CI checks listed above. It blocks branch deletion and non-fast-forward
+updates. The ruleset currently requires zero approving reviews and has no bypass
+actors. Consult the live rulesets for the current configuration.
+
+GitHub's CodeQL default setup is configured with the default query suite for
+Actions, JavaScript/TypeScript, and Python, with a weekly schedule. The most
+recent default-branch CodeQL run completed successfully. CodeQL is a separate
+security analysis and is not one of the four required status checks in the
+current quality-gate ruleset.
+
+Secret scanning and push protection are enabled. Secret scanning for
+non-provider patterns and validity checks are disabled. Keep secrets out of
+commits and fixtures regardless of scanning coverage.
+
+Dependabot vulnerability alerts and Dependabot security updates are enabled.
+The `open-pull-requests-limit: 0` setting disables regular version-update PRs;
+security updates remain enabled separately in GitHub settings. The advisory
+Dependency Check is optional and its warnings complement vulnerability alerts.
