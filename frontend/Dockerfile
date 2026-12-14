@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:24.24.0-trixie-slim AS build
+FROM node:26.15.0-trixie-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
