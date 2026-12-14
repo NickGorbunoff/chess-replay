@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:24.24.0-trixie-slim AS node-deps
+FROM node:26.15.0-trixie-slim AS node-deps
 WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssl \
