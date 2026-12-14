@@ -13,6 +13,22 @@ and supports review and spaced repetition through an interactive board.
 - Practice on an interactive board, track attempts, and schedule reviews.
 - Request progressive hints and deterministic explanations based on saved facts.
 
+## Screenshots
+
+The screens below show the application with synthetic demo data.
+
+**Dashboard**
+
+![Dashboard with player library and training progress](docs/screenshots/dashboard.png)
+
+**Game analysis**
+
+![Game analysis showing a selected mistake](docs/screenshots/game-analysis.png)
+
+**Training**
+
+![Scheduled training with a chess puzzle](docs/screenshots/training.png)
+
 ## Quick start
 
 Install Docker Desktop, or Docker Engine with BuildKit and the Compose plugin.
@@ -89,6 +105,7 @@ supports direct API move verification. See the [detailed architecture](docs/arch
 - [Testing and CI](docs/testing.md)
 - [Local performance baseline](docs/performance.md)
 - [Security and distribution](docs/security.md)
+- [Changelog](CHANGELOG.md)
 
 ## Running checks
 
